@@ -9,11 +9,12 @@ from x86_ast import *
 
 
 def convert_int(value):
-    return Tree("int_a", [value])    
+    return Tree("int_a", [value])
     # if value >= 0:
     #     return Tree("int_a", [value])
     # else:
     #     return Tree("neg_a", [Tree("int_a", [-value])])
+
 
 def convert_arg(arg):
     match arg:
@@ -32,6 +33,7 @@ def convert_arg(arg):
         case _:
             raise Exception('convert_arg: unhandled ' + repr(arg))
 
+
 def convert_instr(instr):
     match instr:
         case Instr(instr, args):
@@ -44,6 +46,7 @@ def convert_instr(instr):
             return Tree('j' + cc, [label])
         case _:
             raise Exception('error in convert_instr, unhandled ' + repr(instr))
+
 
 def convert_program(p):
     if isinstance(p.body, list):

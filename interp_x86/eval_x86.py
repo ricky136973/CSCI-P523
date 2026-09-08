@@ -17,9 +17,11 @@ def interp_x86(program):
     for s in x86_output:
         print(s, end='')
 
+
 @dataclass
 class FunPointer:
     fun_name: str
+
 
 class X86Emulator:
     def __init__(self, logging=True):
@@ -62,7 +64,6 @@ class X86Emulator:
             self.eval_instrs(blocks['start'], blocks,
                              output)
 
-
         self.log('FINAL STATE:')
         if self.logging:
             print(self.print_state())
@@ -85,8 +86,6 @@ class X86Emulator:
         orig_registers = self.registers.copy()
         orig_variables = self.variables.copy()
 
-
-
         self.log('Executing instructions:')
         self.log(s)
 
@@ -102,14 +101,14 @@ class X86Emulator:
         self.log(f'OUTPUT: {output}')
         self.log('========== FINISHED EXECUTION ==============================')
 
-        changes_memory = [[ f'mem {k}', orig_memory[k], self.memory[k] ] \
-                          for k in self.diff_dicts(self.memory, orig_memory) ]
-        changes_registers = [[ f'reg {k}',orig_registers[k],self.registers[k] ]\
-                             for k in \
-                             self.diff_dicts(self.registers, orig_registers) ]
-        changes_variables =[[ f'var {k}',orig_variables[k],self.variables[k] ] \
-                             for k in \
-                             self.diff_dicts(self.variables, orig_variables) ]
+        changes_memory = [[f'mem {k}', orig_memory[k], self.memory[k]]
+                          for k in self.diff_dicts(self.memory, orig_memory)]
+        changes_registers = [[f'reg {k}', orig_registers[k], self.registers[k]]
+                             for k in
+                             self.diff_dicts(self.registers, orig_registers)]
+        changes_variables = [[f'var {k}', orig_variables[k], self.variables[k]]
+                             for k in
+                             self.diff_dicts(self.variables, orig_variables)]
 
         all_changes = changes_memory + changes_registers + changes_variables
 
@@ -129,14 +128,14 @@ class X86Emulator:
         import pandas as pd
 
         pd.set_option("display.max_rows", None)
-        memory = [[ f'mem {k}', self.memory[k] ] \
-                  for k in sorted(self.memory.keys()) ]
-        registers = [[ f'reg {k}', self.registers[k] ] \
-                     for k in self.registers.keys() ]
-        variables = [[ f'var {k}', self.variables[k] ] \
-                     for k in self.variables.keys() ]
-        gvals = [[ f'{k}', self.global_vals[k] ] \
-                 for k in self.global_vals.keys() ]
+        memory = [[f'mem {k}', self.memory[k]]
+                  for k in sorted(self.memory.keys())]
+        registers = [[f'reg {k}', self.registers[k]]
+                     for k in self.registers.keys()]
+        variables = [[f'var {k}', self.variables[k]]
+                     for k in self.variables.keys()]
+        gvals = [[f'{k}', self.global_vals[k]]
+                 for k in self.global_vals.keys()]
 
         all_state = memory + registers + variables + gvals
 
@@ -150,19 +149,18 @@ class X86Emulator:
 
     def eval_imm(self, e) -> int:
         if e.data == 'int_a':
-           v = int(e.children[0])
-           if is_int64(v):
-               return v
-           else: 
-               raise Exception('eval_imm: invalid immediate:', v)
-             
+            v = int(e.children[0])
+            if is_int64(v):
+                return v
+            else:
+                raise Exception('eval_imm: invalid immediate:', v)
+
         # if e.data == 'int_a':
         #     return int(e.children[0])
         # elif e.data == 'neg_a':
         #     return -self.eval_imm(e.children[0])
         else:
             raise Exception('eval_imm: unknown immediate:', e)
-
 
     def eval_arg(self, a):
         if a.data == 'reg_a':
@@ -178,7 +176,7 @@ class X86Emulator:
         elif a.data == 'mem_a':
             offset, reg = a.children
             addr = self.registers[reg]
-            offset_addr = add64(addr,self.eval_imm(offset))
+            offset_addr = add64(addr, self.eval_imm(offset))
             # offset_addr = addr + self.eval_imm(offset)
             return self.memory[offset_addr]
         elif a.data == 'global_val_a':
@@ -196,8 +194,8 @@ class X86Emulator:
         elif a.data == 'mem_a':
             offset, reg = a.children
             addr = self.registers[reg]
-            #offset_addr = addr + self.eval_imm(offset)
-            offset_addr = add64(addr,self.eval_imm(offset))
+            # offset_addr = addr + self.eval_imm(offset)
+            offset_addr = add64(addr, self.eval_imm(offset))
             self.memory[offset_addr] = v
         elif a.data == 'direct_mem_a':
             reg = a.children[0]
@@ -268,17 +266,17 @@ class X86Emulator:
                 elif instr.data == 'je' and self.registers['EFLAGS'] == 'e':
                     perform_jump = True
                 elif instr.data == 'jne' \
-                     and self.registers['EFLAGS'] in ['g','l']:
+                        and self.registers['EFLAGS'] in ['g', 'l']:
                     perform_jump = True
                 elif instr.data == 'jl' and self.registers['EFLAGS'] == 'l':
                     perform_jump = True
                 elif instr.data == 'jle' \
-                     and self.registers['EFLAGS'] in ['l', 'e']:
+                        and self.registers['EFLAGS'] in ['l', 'e']:
                     perform_jump = True
                 elif instr.data == 'jg' and self.registers['EFLAGS'] == 'g':
                     perform_jump = True
                 elif instr.data == 'jge' \
-                     and self.registers['EFLAGS'] in ['g', 'e']:
+                        and self.registers['EFLAGS'] in ['g', 'e']:
                     perform_jump = True
 
                 if perform_jump:
@@ -288,7 +286,7 @@ class X86Emulator:
                         return
                     else:
                         raise Exception('jump to invalid target ' + target)
-                    return # after jumping, toss continuation
+                    return  # after jumping, toss continuation
 
             elif instr.data in ['sete', 'setne', 'setl', 'setle', 'setg', 'setge']:
                 a1 = instr.children[0]
@@ -300,16 +298,15 @@ class X86Emulator:
                 elif instr.data == 'setl' and self.registers['EFLAGS'] == 'l':
                     self.store_arg(a1, 1)
                 elif instr.data == 'setle' \
-                     and self.registers['EFLAGS'] in ['l', 'e']:
+                        and self.registers['EFLAGS'] in ['l', 'e']:
                     self.store_arg(a1, 1)
                 elif instr.data == 'setg' and self.registers['EFLAGS'] == 'g':
                     self.store_arg(a1, 1)
                 elif instr.data == 'setge' \
-                     and self.registers['EFLAGS'] in ['g', 'e']:
+                        and self.registers['EFLAGS'] in ['g', 'e']:
                     self.store_arg(a1, 1)
                 else:
                     self.store_arg(a1, 0)
-
 
             elif instr.data == 'callq':
                 target = str(instr.children[0])
@@ -326,7 +323,8 @@ class X86Emulator:
                         print(self.print_state())
 
                 elif target == 'initialize':
-                    self.log(f'CALL TO initialize: {self.registers["rdi"]}, {self.registers["rsi"]}')
+                    self.log(
+                        f'CALL TO initialize: {self.registers["rdi"]}, {self.registers["rsi"]}')
                     rootstack_size = self.registers['rdi']
                     heap_size = self.registers['rsi']
 
@@ -336,20 +334,20 @@ class X86Emulator:
                     fromspace_begin = 100000
                     fromspace_end = fromspace_begin + heap_size
 
-                    self.global_vals = { **self.global_vals,
-                        'rootstack_begin': rs_begin,
-                        'rootstack_end': rs_end,
-                        'free_ptr': fromspace_begin,
-                        'fromspace_begin': fromspace_begin,
-                        'fromspace_end': fromspace_end
-                    }
+                    self.global_vals = {**self.global_vals,
+                                        'rootstack_begin': rs_begin,
+                                        'rootstack_end': rs_end,
+                                        'free_ptr': fromspace_begin,
+                                        'fromspace_begin': fromspace_begin,
+                                        'fromspace_end': fromspace_end
+                                        }
 
                     if self.logging:
                         print(self.print_state())
 
-
                 elif target == 'collect':
-                    self.log(f'CALL TO collect: need {self.registers["rsi"]} bytes')
+                    self.log(
+                        f'CALL TO collect: need {self.registers["rsi"]} bytes')
 
                     needed = self.registers["rsi"]
                     fsb = self.global_vals['fromspace_begin']
@@ -404,15 +402,13 @@ class X86Emulator:
                 assert isinstance(v, FunPointer)
                 target = v.fun_name
                 self.eval_instrs(blocks[target], blocks, output)
-                return # after jumping, toss continuation
+                return  # after jumping, toss continuation
 
             else:
                 raise RuntimeError(f'Unknown instruction: {instr.data}')
 
             if self.logging:
                 print(self.print_state())
-
-
 
 
 prog1 = """

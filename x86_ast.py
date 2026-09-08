@@ -14,7 +14,7 @@ class X86Program:
     def __str__(self):
         result = ''
         if isinstance(self.body, dict):
-            for (l,ss) in self.body.items():
+            for (l, ss) in self.body.items():
                 if l == 'main':
                     result += '\t.globl ' + label_name('main') + '\n'
                 result += '\t.align 16\n'
@@ -33,6 +33,7 @@ class X86Program:
         result += '\n'
         return result
 
+
 @dataclass
 class X86ProgramDefs:
     defs: list[ast.FunctionDef]
@@ -40,9 +41,18 @@ class X86ProgramDefs:
     def __str__(self):
         return "\n".join([str(d) for d in self.defs])
 
-class instr: ...
-class arg: ...
-class location(arg): ...
+
+class instr:
+    ...
+
+
+class arg:
+    ...
+
+
+class location(arg):
+    ...
+
 
 @dataclass(frozen=True, eq=False)
 class Instr(instr):
@@ -56,10 +66,13 @@ class Instr(instr):
 
     def source(self):
         return self.args[0]
+
     def target(self):
         return self.args[-1]
+
     def __str__(self):
         return indent_stmt() + self.instr + ' ' + ', '.join(str(a) for a in self.args)
+
 
 @dataclass(frozen=True, eq=False)
 class Callq(instr):
@@ -69,6 +82,7 @@ class Callq(instr):
     def __str__(self):
         return indent_stmt() + 'callq' + ' ' + label_name(self.func)
 
+
 @dataclass(frozen=True, eq=False)
 class IndirectCallq(instr):
     func: arg
@@ -76,6 +90,7 @@ class IndirectCallq(instr):
 
     def __str__(self):
         return indent_stmt() + 'callq' + ' *' + str(self.func)
+
 
 @dataclass(frozen=True, eq=False)
 class JumpIf(instr):
@@ -85,6 +100,7 @@ class JumpIf(instr):
     def __str__(self):
         return indent_stmt() + 'j' + self.cc + ' ' + label_name(self.label)
 
+
 @dataclass(frozen=True, eq=False)
 class Jump(instr):
     label: str
@@ -92,12 +108,14 @@ class Jump(instr):
     def __str__(self):
         return indent_stmt() + 'jmp ' + label_name(self.label)
 
+
 @dataclass(frozen=True, eq=False)
 class IndirectJump(instr):
     target: location
 
     def __str__(self):
         return indent_stmt() + 'jmp *' + str(self.target)
+
 
 @dataclass(frozen=True, eq=False)
 class TailJump(instr):
@@ -107,6 +125,7 @@ class TailJump(instr):
     def __str__(self):
         return indent_stmt() + 'tailjmp ' + str(self.func)
 
+
 @dataclass(frozen=True)
 class Variable(location):
     id: str
@@ -114,12 +133,14 @@ class Variable(location):
     def __str__(self):
         return self.id
 
+
 @dataclass(frozen=True)
 class Immediate(arg):
     value: int
 
     def __str__(self):
-        return '$' +  str(self.value)
+        return '$' + str(self.value)
+
 
 @dataclass(frozen=True)
 class Reg(location):
@@ -128,9 +149,11 @@ class Reg(location):
     def __str__(self):
         return '%' + self.id
 
+
 @dataclass(frozen=True)
 class ByteReg(Reg):
     pass
+
 
 @dataclass(frozen=True)
 class Deref(arg):
@@ -139,6 +162,7 @@ class Deref(arg):
 
     def __str__(self):
         return str(self.offset) + '(%' + self.reg + ')'
+
 
 @dataclass(frozen=True)
 class Global(arg):

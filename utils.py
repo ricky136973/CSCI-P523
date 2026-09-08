@@ -111,7 +111,8 @@ AnnAssign.__str__ = str_AnnAssign
 
 def repr_AnnAssign(self):
     return indent_stmt() + 'AnnAssign(' + repr(self.target) + ', ' \
-           + repr(self.annotation) + ', ' + repr(self.value) + repr(self.simple) + ')'
+        + repr(self.annotation) + ', ' + \
+        repr(self.value) + repr(self.simple) + ')'
 
 
 AnnAssign.__repr__ = repr_AnnAssign
@@ -304,7 +305,7 @@ UnaryOp.__repr__ = repr_UnaryOp
 
 def str_Call(self):
     return str(self.func) \
-           + '(' + ', '.join([str(arg) for arg in self.args]) + ')'
+        + '(' + ', '.join([str(arg) for arg in self.args]) + ')'
 
 
 Call.__str__ = str_Call
@@ -528,7 +529,8 @@ Subscript.__repr__ = repr_Subscript
 
 def str_FunctionDef(self):
     if isinstance(self.args, ast.arguments):
-        params = ', '.join([a.arg + ' : ' + str(a.annotation) for a in self.args.args])
+        params = ', '.join([a.arg + ' : ' + str(a.annotation)
+                           for a in self.args.args])
     else:
         params = ', '.join([x + ' : ' + str(t) for (x, t) in self.args])
     indent()
@@ -546,7 +548,7 @@ def str_FunctionDef(self):
         body = ''
     dedent()
     return indent_stmt() + 'def ' + self.name + '(' + params + ')' + \
-           ' -> ' + str(self.returns) + ':\n' + body + '\n'
+        ' -> ' + str(self.returns) + ':\n' + body + '\n'
 
 
 def repr_FunctionDef(self):
@@ -578,8 +580,10 @@ Lambda.__repr__ = repr_Lambda
 def str_ImportFrom(self):
     return indent_stmt() + 'from' + ' X ' + 'import' + ' Y\n'
 
+
 def repr_ImportFrom(self):
     return 'ImportFrom()'
+
 
 ImportFrom.__str__ = str_ImportFrom
 ImportFrom.__repr__ = repr_ImportFrom
@@ -627,6 +631,7 @@ def generate_name(name):
 class Type:
     pass
 
+
 def make_assigns(bs):
     return [Assign([x], rhs) for (x, rhs) in bs]
 
@@ -672,9 +677,11 @@ class Inst(expr):
 
     def __str__(self):
         return str(self.generic) + str(self.type_args)
-    
+
 # An uninitialized value of a given type.
 # Needed for boxing local variables.
+
+
 @dataclass
 class Uninitialized(expr):
     ty: Type
@@ -748,11 +755,13 @@ class AllocateClosure(expr):
         return 'alloc_clos(' + str(self.length) + ',' + str(self.ty) \
                + ',' + str(self.arity) + ')'
 
+
 @dataclass
 class UncheckedCast(expr):
     exp: expr
     ty: Type
-    __match_args__ = ("exp","ty")
+    __match_args__ = ("exp", "ty")
+
 
 @dataclass
 class Collect(stmt):
@@ -838,13 +847,16 @@ class FunctionType(Type):
         return 'Callable[[' + ','.join([str(p) for p in self.param_types]) + ']' \
                + ', ' + str(self.ret_type) + ']'
 
+
 @dataclass(eq=True)
 class GenericVar(Type):
     id: str
     __match_args__ = ("id",)
+
     def __str__(self):
         return str(self.id)
-    
+
+
 @dataclass(eq=True)
 class AllType(Type):
     params: list[str]
@@ -854,6 +866,7 @@ class AllType(Type):
     def __str__(self):
         return '∀ ' + ','.join([str(p) for p in self.params]) + '(' \
             + str(self.typ) + ')'
+
 
 @dataclass(eq=True)
 class FunRef(expr):
@@ -1049,6 +1062,7 @@ class ProxiedList(Value):
 
 ################################################################################
 
+
 class TrappedError(Exception):
     pass
 
@@ -1059,45 +1073,55 @@ class TrappedError(Exception):
 
 # signed 64-bit arithmetic
 
-min_int64 = -(1<<63)
+min_int64 = -(1 << 63)
 
-max_int64 = (1<<63)-1
+max_int64 = (1 << 63)-1
 
-mask_64 = (1<<64)-1
+mask_64 = (1 << 64)-1
 
-offset_64 = 1<<63
+offset_64 = 1 << 63
+
 
 def to_unsigned(x):
     return x & mask_64
 
+
 def to_signed(x):
     return ((x + offset_64) & mask_64) - offset_64
 
-def add64(x,y):
+
+def add64(x, y):
     return to_signed(x+y)
 
-def sub64(x,y):
+
+def sub64(x, y):
     return to_signed(x-y)
 
-def mul64(x,y):
+
+def mul64(x, y):
     return to_signed(x*y)
+
 
 def neg64(x):
     return to_signed(-x)
 
-def xor64(x,y):
-    return to_signed(x^y)
+
+def xor64(x, y):
+    return to_signed(x ^ y)
+
 
 def is_int64(x) -> bool:
-    return isinstance(x,int) and (x >= min_int64 and x <= max_int64)
+    return isinstance(x, int) and (x >= min_int64 and x <= max_int64)
+
 
 def input_int() -> int:
     # entering illegal characters may cause exception,
     # but we won't worry about that
     x = int(input())
     # clamp to 64 bit signed number, emulating behavior of C's scanf
-    x = min(max_int64,max(min_int64,x))
+    x = min(max_int64, max(min_int64, x))
     return x
+
 
 def unzip(ls):
     xs, ys = [], []
@@ -1162,21 +1186,21 @@ def test_pass(passname, interp_dict, program_root, ast,
         sys.stdin = open(input_file, 'r')
         sys.stdout = open(output_file, 'w')
         interp_dict[passname](ast)
-        print() # print a newline to make diff happy
+        print()  # print a newline to make diff happy
         sys.stdin = stdin
         sys.stdout = stdout
-        result = os.system('diff' + ' -b ' + output_file \
+        result = os.system('diff' + ' -b ' + output_file
                            + ' ' + program_root + '.golden')
         if result == 0:
-            trace('compiler ' + compiler_name + ' success on pass ' + passname \
+            trace('compiler ' + compiler_name + ' success on pass ' + passname
                   + ' on test\n' + program_root + '\n')
             return 1
         else:
-            print('compiler ' + compiler_name + ' failed pass ' + passname \
+            print('compiler ' + compiler_name + ' failed pass ' + passname
                   + ' on test:\n' + program_root + '\n')
             return 0
     else:
-        trace('compiler ' + compiler_name + ' skip test on pass ' + passname \
+        trace('compiler ' + compiler_name + ' skip test on pass ' + passname
               + ' on test\n' + program_root + '\n')
         return 0  # ??
 
@@ -1203,7 +1227,6 @@ def compile_and_test(compiler, compiler_name,
         trace('\n# type checking source program\n')
         type_check_dict['source'](program)
 
-
     passname = 'partial_eval'
     if hasattr(compiler, passname):
         trace('\n# ' + passname + '\n')
@@ -1229,7 +1252,7 @@ def compile_and_test(compiler, compiler_name,
         successful_passes += \
             test_pass(passname, interp_dict, program_root, program,
                       compiler_name)
-        
+
     passname = 'uniquify'
     if hasattr(compiler, passname):
         trace('\n# ' + passname + '\n')
@@ -1279,7 +1302,7 @@ def compile_and_test(compiler, compiler_name,
         successful_passes += \
             test_pass(passname, interp_dict, program_root, program,
                       compiler_name)
-        
+
     passname = 'erase_types'
     if hasattr(compiler, passname):
         trace('\n# ' + passname + '\n')
@@ -1292,7 +1315,7 @@ def compile_and_test(compiler, compiler_name,
         successful_passes += \
             test_pass(passname, interp_dict, program_root, program,
                       compiler_name)
-        
+
     passname = 'cast_insert'
     if hasattr(compiler, passname):
         trace('\n# ' + passname + '\n')
@@ -1487,14 +1510,15 @@ def compile_and_test(compiler, compiler_name,
             output_file = program_root + '.out'
             os.system('./a.out < ' + input_file + ' > ' + output_file)
 
-        result = os.system('diff' + ' -b ' + program_root + '.out ' \
+        result = os.system('diff' + ' -b ' + program_root + '.out '
                            + program_root + '.golden')
         if result == 0:
             successful_passes += 1
             successful_test = 1
-            print('compiler ' + compiler_name + ' passed test ' + os.path.basename(program_root))
+            print('compiler ' + compiler_name + ' passed test ' +
+                  os.path.basename(program_root))
         else:
-            print('compiler ' + compiler_name + ', executable failed' \
+            print('compiler ' + compiler_name + ', executable failed'
                   + ' on test ' + os.path.basename(program_root))
     return (successful_passes, total_passes, successful_test)
 
@@ -1607,10 +1631,12 @@ def compile(compiler, compiler_name, type_check_L, type_check_C,
 # C intermediate language, run all the passes in the compiler,
 # checking that the resulting programs produce output that matches the
 # golden file.
+
+
 def run_one_test(test, lang, compiler, compiler_name,
                  type_check_dict, interp_dict):
-#    test_root = os.path.splitext(test)[0]
-#    test_name = os.path.basename(test_root)
+    #    test_root = os.path.splitext(test)[0]
+    #    test_name = os.path.basename(test_root)
     return compile_and_test(compiler, compiler_name, type_check_dict,
                             interp_dict, test)
 
@@ -1625,7 +1651,7 @@ def run_tests(lang, compiler, compiler_name, type_check_dict, interp_dict):
     homedir = os.getcwd()
     directory = homedir + '/tests/' + lang + '/'
     if not os.path.isdir(directory):
-        raise Exception('missing directory for test programs: ' \
+        raise Exception('missing directory for test programs: '
                         + directory)
     for (dirpath, dirnames, filenames) in os.walk(directory):
         tests = filter(is_python_extension, filenames)
@@ -1646,9 +1672,9 @@ def run_tests(lang, compiler, compiler_name, type_check_dict, interp_dict):
         total_tests += 1
 
     # Report the pass/fails
-    print('tests: ' + repr(successful_tests) + '/' + repr(total_tests) \
+    print('tests: ' + repr(successful_tests) + '/' + repr(total_tests)
           + ' for compiler ' + compiler_name + ' on language ' + lang)
-    print('passes: ' + repr(successful_passes) + '/' + repr(total_passes) \
+    print('passes: ' + repr(successful_passes) + '/' + repr(total_passes)
           + ' for compiler ' + compiler_name + ' on language ' + lang)
 
     failed_tests = total_tests - successful_tests
