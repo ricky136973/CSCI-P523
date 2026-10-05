@@ -1,12 +1,16 @@
 import ast
 from ast import *
-from utils import generate_name
+from utils import Begin, Goto, CProgram, generate_name
 import x86_ast
 from x86_ast import *
 import os
 from typing import Sequence
-from graph import UndirectedAdjList
+from graph import *
 from priority_queue import PriorityQueue, KeyWithPosition
+
+FLAGS = {
+    'partial_eval': True
+}
 
 Binding = tuple[Name, expr]
 Temporaries = list[Binding]
@@ -56,81 +60,292 @@ class Compiler:
             case _:
                 return BinOp(left, Add(), right)
 
-    def pe_exp(self, e: expr, const: dict[str, expr]) -> expr:
-        match e:
-            case Name(id):
-                return const[id] if id in const else e
-            case UnaryOp(USub(), operand):
-                return self.pe_neg(self.pe_exp(operand, const))
-            case BinOp(left, Add(), right):
-                return self.pe_add(
-                    self.pe_exp(left, const),
-                    self.pe_exp(right, const)
+    def pe_sub(self, left: expr, right: expr) -> expr:
+        return self.pe_add(left, self.pe_neg(right))
+
+    def pe_not_cmp(self, op: cmpop) -> cmpop:
+        match op:
+            case Eq():
+                return NotEq()
+            case NotEq():
+                return Eq()
+            case Lt():
+                return GtE()
+            case LtE():
+                return Gt()
+            case Gt():
+                return LtE()
+            case GtE():
+                return Lt()
+            case _:
+                raise Exception(
+                    f"pe_not_cmp: unexpected {repr(op)}"
                 )
-            case BinOp(left, Sub(), right):
-                return self.pe_add(
-                    self.pe_exp(left, const),
-                    self.pe_neg(self.pe_exp(right, const))
+
+    def pe_not(self, operand: expr) -> expr:
+        match operand:
+            case Constant(bool(value)):
+                return Constant(not value)
+            case Compare(left, [op], [right]):
+                return Compare(left, [self.pe_not_cmp(op)], [right])
+            case UnaryOp(Not(), operand):
+                return operand
+            case _:
+                return UnaryOp(Not(), operand)
+
+    def pe_unaryop(self, op: unaryop, operand: expr) -> expr:
+        match op:
+            case USub():
+                return self.pe_neg(operand)
+            case Not():
+                return self.pe_not(operand)
+            case _:
+                return UnaryOp(op, operand)
+
+    def pe_binop(self, op: operator, left: expr, right: expr) -> expr:
+        match op:
+            case Add():
+                return self.pe_add(left, right)
+            case Sub():
+                return self.pe_sub(left, right)
+            case _:
+                return BinOp(left, op, right)
+
+    def pe_and(self, left: expr, right: expr) -> expr:
+        match left, right:
+            case (Constant(False), _) | (BinOp(And(), [_, Constant(False)]), _):
+                return left
+            case (Constant(True), e) | (e, Constant(True)):
+                return e
+            case _:
+                return BoolOp(And(), [left, right])
+
+    def pe_or(self, left: expr, right: expr) -> expr:
+        match left, right:
+            case (Constant(True), _) | (BinOp(Or(), [_, Constant(True)]), _):
+                return left
+            case (Constant(False), e) | (e, Constant(False)):
+                return e
+            case _:
+                return BoolOp(Or(), [left, right])
+
+    def pe_boolop(self, op: boolop, left: expr, right: expr) -> expr:
+        match op:
+            case And():
+                return self.pe_and(left, right)
+            case Or():
+                return self.pe_or(left, right)
+            case _:
+                return BoolOp(op, [left, right])
+
+    def pe_cmp_const(self, left: int, op: cmpop, right: int) -> bool:
+        match op:
+            case Eq():
+                return left == right
+            case NotEq():
+                return left != right
+            case Lt():
+                return left < right
+            case LtE():
+                return left <= right
+            case Gt():
+                return left > right
+            case GtE():
+                return left >= right
+            case _:
+                raise Exception(
+                    f"pe_cmp_const: unexpected {repr(op)}"
+                )
+
+    def pe_cmp(self, left: expr, op: cmpop, right: expr) -> expr:
+        match left, right:
+            case Constant(int(value_left)), Constant(int(value_right)):
+                return Constant(
+                    self.pe_cmp_const(value_left, op, value_right)
+                )
+            case _:
+                return Compare(left, [op], [right])
+
+    def pe_ifexp(self, test: expr, body: expr, orelse: expr) -> expr:
+        match test:
+            case Constant(bool(value)):
+                return body if value else orelse
+            case UnaryOp(Not(), operand):
+                return IfExp(operand, orelse, body)
+            case _:
+                return IfExp(test, body, orelse)
+
+    def pe_exp(self, e: expr) -> expr:
+        match e:
+            case UnaryOp(op, operand):
+                return self.pe_unaryop(op, self.pe_exp(operand))
+            case BinOp(left, op, right):
+                return self.pe_binop(op, self.pe_exp(left), self.pe_exp(right))
+            case BoolOp(op, values):
+                left = self.pe_exp(values[0])
+                for right in values[1:]:
+                    left = self.pe_boolop(op, left, self.pe_exp(right))
+                return left
+            case Compare(left, [op], [right]):
+                return self.pe_cmp(
+                    self.pe_sub(self.pe_exp(left), self.pe_exp(right)),
+                    op,
+                    Constant(0)
+                )
+            case Compare(left, ops, comparators):
+                return Compare(self.pe_exp(left), ops, [
+                    self.pe_exp(comparator) for comparator in comparators
+                ])
+            case IfExp(test, body, orelse):
+                return self.pe_ifexp(
+                    self.pe_exp(test),
+                    self.pe_exp(body),
+                    self.pe_exp(orelse)
                 )
             case _:
                 return e
 
-    def pe_stmt(self, s: stmt, const: dict[str, expr]) -> stmt:
+    def pe_stmt(self, s: stmt) -> stmt:
         match s:
             case Expr(Call(Name('print'), [arg])):
-                return Expr(Call(Name('print'), [self.pe_exp(arg, const)]))
+                return Expr(Call(Name('print'), [self.pe_exp(arg)]))
             case Expr(value):
-                return Expr(self.pe_exp(value, const))
+                return Expr(self.pe_exp(value))
             case Assign([Name(id)], value):
-                value = self.pe_exp(value, const)
-                if isinstance(value, Constant):
-                    const[id] = value
-                elif id in const:
-                    del const[id]
-                return Assign([Name(id)], value)
+                return Assign([Name(id)], self.pe_exp(value))
+            case If(test, body, orelse):
+                return If(
+                    self.pe_exp(test),
+                    [self.pe_stmt(s) for s in body],
+                    [self.pe_stmt(s) for s in orelse]
+                )
             case _:
                 raise Exception(
                     f"pe_stmt: unexpected {repr(s)}"
                 )
 
-    def partial_eval(self, p: Module) -> Module:
-        const = {}
+    if FLAGS['partial_eval']:
+        def partial_eval(self, p: Module) -> Module:
+            return Module([
+                self.pe_stmt(s) for s in p.body
+            ])
+
+    ############################################################################
+    # Shrink
+    ############################################################################
+
+    def shrink_boolop(self, op: boolop, left: expr, right: expr) -> expr:
+        match op:
+            case And():
+                return IfExp(left, right, Constant(False))
+            case Or():
+                return IfExp(left, Constant(True), right)
+            case _:
+                raise Exception(
+                    f"shrink_boolop: unexpected {repr(op)}"
+                )
+
+    def shrink_exp(self, e: expr) -> expr:
+        match e:
+            case Call(func, args):
+                return Call(func, [self.shrink_exp(arg) for arg in args])
+            case UnaryOp(op, operand):
+                return UnaryOp(op, self.shrink_exp(operand))
+            case BinOp(left, op, right):
+                return BinOp(self.shrink_exp(left), op, self.shrink_exp(right))
+            case BoolOp(op, values):
+                left = self.shrink_exp(values[0])
+                for right in values[1:]:
+                    left = self.shrink_boolop(op, left, self.shrink_exp(right))
+                return left
+            case Compare(left, ops, comparators):
+                return Compare(self.shrink_exp(left), ops, [
+                    self.shrink_exp(comparator) for comparator in comparators
+                ])
+            case IfExp(test, body, orelse):
+                return IfExp(
+                    self.shrink_exp(test),
+                    self.shrink_exp(body),
+                    self.shrink_exp(orelse)
+                )
+            case _:
+                return e
+
+    def shrink_stmt(self, s: stmt) -> stmt:
+        match s:
+            case Expr(value):
+                return Expr(self.shrink_exp(value))
+            case Assign(targets, value):
+                return Assign(targets, self.shrink_exp(value))
+            case If(test, body, orelse):
+                return If(
+                    self.shrink_exp(test),
+                    [self.shrink_stmt(s) for s in body],
+                    [self.shrink_stmt(s) for s in orelse]
+                )
+            case _:
+                raise Exception(
+                    f"shrink_stmt: unexpected {repr(s)}"
+                )
+
+    def shrink(self, p: Module) -> Module:
         return Module([
-            self.pe_stmt(s, const) for s in p.body
+            self.shrink_stmt(s) for s in p.body
         ])
 
     ############################################################################
     # Remove Complex Operands
     ############################################################################
 
+    def rco_atom(
+        self, e: expr, tmps: Temporaries, need_atomic: bool
+    ) -> tuple[expr, Temporaries]:
+        if need_atomic:
+            tmp = Name(generate_name('tmp'))
+            return tmp, tmps + [(tmp, e)]
+        else:
+            return e, tmps
+
     def rco_exp(self, e: expr, need_atomic: bool) -> tuple[expr, Temporaries]:
         match e:
             case Constant() | Name():
                 return e, []
             case Call(Name('input_int'), []):
-                if need_atomic:
-                    tmp = Name(generate_name('tmp'))
-                    return tmp, [(tmp, e)]
-                else:
-                    return e, []
+                return self.rco_atom(e, [], need_atomic)
             case UnaryOp(op, operand):
                 operand, tmps = self.rco_exp(operand, True)
-                e = UnaryOp(op, operand)
-                if need_atomic:
-                    tmp = Name(generate_name('tmp'))
-                    return tmp, tmps + [(tmp, e)]
-                else:
-                    return e, tmps
+                return self.rco_atom(
+                    UnaryOp(op, operand), tmps, need_atomic
+                )
             case BinOp(left, op, right):
                 left, tmps_left = self.rco_exp(left, True)
                 right, tmps_right = self.rco_exp(right, True)
-                e = BinOp(left, op, right)
-                tmps = tmps_left + tmps_right
-                if need_atomic:
-                    tmp = Name(generate_name('tmp'))
-                    return tmp, tmps + [(tmp, e)]
-                else:
-                    return e, tmps
+                return self.rco_atom(
+                    BinOp(left, op, right),
+                    tmps_left + tmps_right,
+                    need_atomic
+                )
+            case Compare(left, [op], [right]):
+                left, tmps_left = self.rco_exp(left, True)
+                right, tmps_right = self.rco_exp(right, True)
+                return self.rco_atom(
+                    Compare(left, [op], [right]),
+                    tmps_left + tmps_right,
+                    need_atomic
+                )
+            case IfExp(test, body, orelse):
+                test, tmps = self.rco_exp(test, False)
+                body, tmps_body = self.rco_exp(body, need_atomic)
+                body = Begin(
+                    [Assign([tmp], e) for tmp, e in tmps_body], body
+                )
+                orelse, tmps_orelse = self.rco_exp(orelse, need_atomic)
+                orelse = Begin(
+                    [Assign([tmp], e) for tmp, e in tmps_orelse], orelse
+                )
+                return self.rco_atom(
+                    IfExp(test, body, orelse), tmps, need_atomic
+                )
             case _:
                 raise Exception(
                     f"rco_exp: unexpected {repr(e)}"
@@ -140,18 +355,31 @@ class Compiler:
         match s:
             case Expr(Call(Name('print'), [arg])):
                 arg, tmps = self.rco_exp(arg, True)
-                return [Assign([tmp], e) for tmp, e in tmps] + [
+                return [
+                    *[Assign([tmp], e) for tmp, e in tmps],
                     Expr(Call(Name('print'), [arg]))
                 ]
             case Expr(value):
                 value, tmps = self.rco_exp(value, False)
-                return [Assign([tmp], e) for tmp, e in tmps] + [
+                return [
+                    *[Assign([tmp], e) for tmp, e in tmps],
                     Expr(value)
                 ]
             case Assign([Name(id)], value):
                 value, tmps = self.rco_exp(value, False)
-                return [Assign([tmp], e) for tmp, e in tmps] + [
+                return [
+                    *[Assign([tmp], e) for tmp, e in tmps],
                     Assign([Name(id)], value)
+                ]
+            case If(test, body, orelse):
+                test, tmps = self.rco_exp(test, False)
+                return [
+                    *[Assign([tmp], e) for tmp, e in tmps],
+                    If(
+                        test,
+                        [s for s in body for s in self.rco_stmt(s)],
+                        [s for s in orelse for s in self.rco_stmt(s)]
+                    )
                 ]
             case _:
                 raise Exception(
@@ -164,6 +392,160 @@ class Compiler:
         ])
 
     ############################################################################
+    # Explicate Control
+    ############################################################################
+
+    def create_block(
+        self,
+        ss: list[stmt],
+        basic_blocks: dict[str, list[stmt]]
+    ) -> list[stmt]:
+        match ss:
+            case [Goto()]:
+                return ss
+            case _:
+                label = label_name(generate_name('block'))
+                basic_blocks[label] = ss
+                return [Goto(label)]
+
+    def explicate_effect(
+        self,
+        e: expr,
+        cont: list[stmt],
+        basic_blocks: dict[str, list[stmt]]
+    ) -> list[stmt]:
+        match e:
+            case Call():
+                return [Expr(e), *cont]
+            case IfExp(test, body, orelse):
+                goto = self.create_block(cont, basic_blocks)
+                body = self.explicate_effect(body, goto, basic_blocks)
+                orelse = self.explicate_effect(orelse, goto, basic_blocks)
+                return self.explicate_pred(test, body, orelse, basic_blocks)
+            case Begin(body, result):
+                return self.explicate_stmts(
+                    body,
+                    self.explicate_effect(result, cont, basic_blocks),
+                    basic_blocks
+                )
+            case _:
+                return cont
+
+    def explicate_assign(
+        self,
+        value: expr,
+        target: expr,
+        cont: list[stmt],
+        basic_blocks: dict[str, list[stmt]]
+    ) -> list[stmt]:
+        match value:
+            case IfExp(test, body, orelse):
+                goto = self.create_block(cont, basic_blocks)
+                body = self.explicate_assign(
+                    body, target, goto, basic_blocks
+                )
+                orelse = self.explicate_assign(
+                    orelse, target, goto, basic_blocks
+                )
+                return self.explicate_pred(test, body, orelse, basic_blocks)
+            case Begin(body, result):
+                return self.explicate_stmts(
+                    body,
+                    self.explicate_assign(result, target, cont, basic_blocks),
+                    basic_blocks
+                )
+            case _:
+                return [Assign([target], value), *cont]
+
+    def explicate_pred(
+        self,
+        test: expr,
+        body: list[stmt],
+        orelse: list[stmt],
+        basic_blocks: dict[str, list[stmt]]
+    ) -> list[stmt]:
+        match test:
+            case Constant(bool(value)):
+                return body if value else orelse
+            case UnaryOp(Not(), operand):
+                return self.explicate_pred(operand, orelse, body, basic_blocks)
+            case Compare():
+                goto_body = self.create_block(body, basic_blocks)
+                goto_orelse = self.create_block(orelse, basic_blocks)
+                return [If(test, goto_body, goto_orelse)]
+            case IfExp(test_inner, body_inner, orelse_inner):
+                goto_body = self.create_block(body, basic_blocks)
+                goto_orelse = self.create_block(orelse, basic_blocks)
+                body_inner = self.explicate_pred(
+                    body_inner, goto_body, goto_orelse, basic_blocks
+                )
+                orelse_inner = self.explicate_pred(
+                    orelse_inner, goto_body, goto_orelse, basic_blocks
+                )
+                return self.explicate_pred(
+                    test_inner, body_inner, orelse_inner, basic_blocks
+                )
+            case Begin(body_inner, result):
+                goto_body = self.create_block(body, basic_blocks)
+                goto_orelse = self.create_block(orelse, basic_blocks)
+                return self.explicate_stmts(
+                    body_inner,
+                    self.explicate_pred(
+                        result, goto_body, goto_orelse, basic_blocks
+                    ),
+                    basic_blocks
+                )
+            case _:
+                return [If(
+                    Compare(test, [NotEq()], [Constant(False)]),
+                    self.create_block(body, basic_blocks),
+                    self.create_block(orelse, basic_blocks)
+                )]
+
+    def explicate_stmt(
+        self,
+        s: stmt,
+        cont: list[stmt],
+        basic_blocks: dict[str, list[stmt]]
+    ) -> list[stmt]:
+        match s:
+            case Expr(value):
+                return self.explicate_effect(value, cont, basic_blocks)
+            case Assign([target], value):
+                return self.explicate_assign(value, target, cont, basic_blocks)
+            case If(test, body, orelse):
+                goto = self.create_block(cont, basic_blocks)
+                return self.explicate_pred(
+                    test,
+                    self.explicate_stmts(body, goto, basic_blocks),
+                    self.explicate_stmts(orelse, goto, basic_blocks),
+                    basic_blocks
+                )
+            case _:
+                raise Exception(
+                    f"explicate_stmt: unexpected {repr(s)}"
+                )
+
+    def explicate_stmts(
+        self,
+        ss: list[stmt],
+        cont: list[stmt],
+        basic_blocks: dict[str, list[stmt]]
+    ) -> list[stmt]:
+        body = cont.copy()
+        for s in reversed(ss):
+            body = self.explicate_stmt(s, body, basic_blocks)
+        return body
+
+    def explicate_control(self, p: Module) -> CProgram:
+        basic_blocks = {}
+        body = self.explicate_stmts(
+            p.body, [Return(Constant(0))], basic_blocks
+        )
+        basic_blocks[label_name('start')] = body
+        return CProgram(basic_blocks)
+
+    ############################################################################
     # Select Instructions
     ############################################################################
 
@@ -172,7 +554,7 @@ class Compiler:
     def select_arg(self, e: expr) -> x86_ast.arg:
         match e:
             case Constant(int(value)):
-                return Immediate(value)
+                return Immediate(int(value))
             case Name(id):
                 return Variable(id)
             case _:
@@ -191,6 +573,25 @@ class Compiler:
                     f"select_op: unexpected {repr(op)}"
                 )
 
+    def select_cmp(self, op: cmpop) -> str:
+        match op:
+            case Eq():
+                return 'e'
+            case NotEq():
+                return 'ne'
+            case Lt():
+                return 'l'
+            case LtE():
+                return 'le'
+            case Gt():
+                return 'g'
+            case GtE():
+                return 'ge'
+            case _:
+                raise Exception(
+                    f"select_cmp: unexpected {repr(op)}"
+                )
+
     def select_exp(self, e: expr) -> list[instr]:
         match e:
             case Constant() | Name():
@@ -206,6 +607,11 @@ class Compiler:
                     Instr('movq', [self.select_arg(operand), Reg('rax')]),
                     Instr('negq', [Reg('rax')])
                 ]
+            case UnaryOp(Not(), operand):
+                return [
+                    Instr('movq', [self.select_arg(operand), Reg('rax')]),
+                    Instr('xorq', [Immediate(1), Reg('rax')])
+                ]
             case BinOp(left, op, right):
                 return [
                     Instr('movq', [self.select_arg(left), Reg('rax')]),
@@ -213,6 +619,15 @@ class Compiler:
                         self.select_op(op),
                         [self.select_arg(right), Reg('rax')]
                     )
+                ]
+            case Compare(left, [op], [right]):
+                return [
+                    Instr(
+                        'cmpq',
+                        [self.select_arg(right), self.select_arg(left)]
+                    ),
+                    Instr('set' + self.select_cmp(op), [ByteReg('al')]),
+                    Instr('movzbq', [ByteReg('al'), Reg('rax')])
                 ]
             case _:
                 raise Exception(
@@ -226,22 +641,19 @@ class Compiler:
                     Instr('movq', [self.select_arg(arg), Reg('rdi')]),
                     Callq('print_int', 1)
                 ]
-            case Expr(Call(Name('input_int'), [])):
-                return [
-                    Callq('read_int', 0)
-                ]
             case Expr(value):
-                return []
+                return self.select_exp(value)
             case Assign([Name(id)], value):
                 match value:
-                    case Constant(value) if isinstance(value, int):
-                        return [
-                            Instr('movq', [Immediate(value), Variable(id)])
-                        ]
-                    case Name(id_src):
-                        return [] if id_src == id else [
-                            Instr('movq', [Variable(id_src), Variable(id)])
-                        ]
+                    case Name(id_src) if id_src == id:
+                        return []
+                    case Constant(int()) | Constant(bool()) | Name():
+                        return [Instr(
+                            'movq',
+                            [self.select_arg(value), Variable(id)]
+                        )]
+                    case UnaryOp(Not(), Name(id_src)) if id_src == id:
+                        return [Instr('xorq', [Immediate(1), Variable(id)])]
                     case (
                         BinOp(Name(id_src), op, e) |
                         BinOp(e, Add() as op, Name(id_src))
@@ -250,19 +662,51 @@ class Compiler:
                             self.select_op(op),
                             [self.select_arg(e), Variable(id)]
                         )]
+                    case Compare(left, [op], [right]):
+                        return [
+                            Instr(
+                                'cmpq',
+                                [self.select_arg(right), self.select_arg(left)]
+                            ),
+                            Instr(
+                                'set' + self.select_cmp(op), [ByteReg('al')]
+                            ),
+                            Instr('movzbq', [ByteReg('al'), Variable(id)])
+                        ]
                     case _:
-                        return self.select_exp(value) + [
+                        return [
+                            *self.select_exp(value),
                             Instr('movq', [Reg('rax'), Variable(id)])
                         ]
+            case Return(value):
+                return [
+                    *self.select_exp(Constant(0) if value is None else value),
+                    Jump(label_name('conclusion'))
+                ]
+            case Goto(label):
+                return [Jump(label)]
+            case If(Compare(left, [op], [right]), [Goto(body)], [Goto(orelse)]):
+                return [
+                    Instr(
+                        'cmpq',
+                        [self.select_arg(right), self.select_arg(left)]
+                    ),
+                    JumpIf(self.select_cmp(op), body),
+                    Jump(orelse)
+                ]
             case _:
                 raise Exception(
                     f"select_stmt: unexpected {repr(s)}"
                 )
 
-    def select_instructions(self, p: Module) -> X86Program:
-        return X86Program([
-            i for s in p.body for i in self.select_stmt(s)
-        ])
+    def select_block(self, ss: list[stmt]) -> list[instr]:
+        return [i for s in ss for i in self.select_stmt(s)]
+
+    def select_instructions(self, p: CProgram) -> X86Program:
+        return X86Program({
+            l: self.select_block(ss)
+            for l, ss in p.body.items()
+        })
 
     ############################################################################
     # Liveness Analysis
@@ -270,6 +714,10 @@ class Compiler:
 
     def uncover_read(self, i: instr) -> set[location]:
         match i:
+            case Instr(instr, _) if instr.startswith('set'):
+                return set()
+            case Instr('movzbq', [ByteReg(id), _]):
+                return {Reg(f'r{id[0]}x')}
             case Instr(instr, args):
                 srcs = [args[0]] if instr == 'movq' else args
                 return {src for src in srcs if isinstance(src, location)}
@@ -284,8 +732,12 @@ class Compiler:
 
     def uncover_write(self, i: instr) -> set[location]:
         match i:
+            case Instr('cmp', args):
+                return set()
+            case Instr(instr, [ByteReg(id)]) if instr.startswith('set'):
+                return {Reg(f'r{id[0]}x')}
             case Instr(_, args):
-                dst = args[-1] if len(args) > 1 else None
+                dst = args[-1] if len(args) > 0 else None
                 return {dst} if isinstance(dst, location) else set()
             case Callq(_, _):
                 return {
@@ -302,17 +754,42 @@ class Compiler:
     ) -> set[location]:
         return after - self.uncover_write(i) | self.uncover_read(i)
 
-    def uncover_live(
-        self, instrs: list[instr]
-    ) -> list[tuple[instr, set[location]]]:
-        after = set()
+    def uncover_live_block(
+        self, instrs: list[instr], after: set[location]
+    ) -> tuple[set[location], list[tuple[instr, set[location]]]]:
         afters = [
             after := self.uncover_live_instr(i, after)
             for i in reversed(instrs)
         ]
         afters.reverse()
         afters = afters[1:] + [set()]
-        return list(zip(instrs, afters))
+        return after, list(zip(instrs, afters))
+
+    def uncover_live(
+        self, p: X86Program
+    ) -> list[tuple[instr, set[location]]]:
+        if isinstance(p.body, list):
+            return self.uncover_live_block(p.body, set())[1]
+        g = DirectedAdjList()
+        for l, instrs in p.body.items():
+            g.add_vertex(l)
+            for i in instrs:
+                match i:
+                    case Jump(k) | JumpIf(_, k): g.add_edge(l, k)
+                    case _: pass
+        g = transpose(g)
+        live_before_block = {l: set() for l in g.vertices()}
+        afters = []
+        for l in topological_sort(g):
+            if l not in p.body:
+                continue
+            before, after = self.uncover_live_block(
+                p.body[l], live_before_block[l]
+            )
+            for k in g.adjacent(l):
+                live_before_block[k] |= before
+            afters += after
+        return afters
 
     ############################################################################
     # Build Interference
@@ -322,11 +799,18 @@ class Compiler:
         self, i: instr, after: set[location]
     ) -> set[tuple[location, location]]:
         match i:
-            case Instr('movq', [s, _]) if isinstance(s, location):
+            case Instr('movq', [src, _]) if isinstance(src, location):
                 return {
                     (d, v)
                     for d in self.uncover_write(i) for v in after
-                    if v != d and v != s
+                    if v != d and v != src
+                }
+            case Instr('movzbq', [ByteReg(id), _]):
+                src = Reg(f'r{id[0]}x')
+                return {
+                    (d, v)
+                    for d in self.uncover_write(i) for v in after
+                    if v != d and v != src
                 }
             case _:
                 return {
@@ -354,9 +838,9 @@ class Compiler:
         m = UndirectedAdjList()
         for i, _ in instrs:
             if isinstance(i, Instr) and i.instr == 'movq':
-                s, d = i.args
-                if isinstance(s, location) and isinstance(d, location):
-                    m.add_edge(s, d)
+                src, dst = i.args
+                if isinstance(src, location) and isinstance(dst, location):
+                    m.add_edge(src, dst)
         return m
 
     def color_graph(
@@ -462,16 +946,18 @@ class Compiler:
             self.assign_homes_arg(a, home) for a in i.args
         ]) if isinstance(i, Instr) else i
 
-    def assign_homes_instrs(self, instrs: list[instr]) -> list[instr]:
-        home = self.allocate_registers(self.uncover_live(instrs))
+    def assign_homes_block(
+        self, instrs: list[instr], home: dict[Variable, x86_ast.arg]
+    ) -> list[instr]:
         return [self.assign_homes_instr(i, home) for i in instrs]
 
     def assign_homes(self, p: X86Program) -> X86Program:
+        home = self.allocate_registers(self.uncover_live(p))
         return X86Program(dict([
-            (l, self.assign_homes_instrs(instrs))
+            (l, self.assign_homes_block(instrs, home))
             for l, instrs in p.body.items()
         ])) if isinstance(p.body, dict) else X86Program(
-            self.assign_homes_instrs(p.body)
+            self.assign_homes_block(p.body, home)
         )
 
     ############################################################################
@@ -488,6 +974,16 @@ class Compiler:
                 return [
                     # Autograder does not recognize `movabsq`
                     Instr('movq', [Immediate(value), dst])
+                ]
+            case Instr('movzbq', [src, Deref(reg_dst, offset_dst)]):
+                return [
+                    Instr('movzbq', [src, Reg('rax')]),
+                    Instr('movq', [Reg('rax'), Deref(reg_dst, offset_dst)])
+                ]
+            case Instr('cmpq', [src, Immediate(value)]):
+                return [
+                    Instr('movq', [Immediate(value), Reg('rax')]),
+                    Instr('cmpq', [src, Reg('rax')])
                 ]
             case Instr(instr, [
                 Deref(reg_src, offset_src),
@@ -512,7 +1008,7 @@ class Compiler:
     # Prelude & Conclusion
     ############################################################################
 
-    def stack_space(self, instrs: list[instr]) -> int:
+    def stack_space_block(self, instrs: list[instr]) -> int:
         stack_space = 32
         for i in instrs:
             if isinstance(i, Instr):
@@ -521,7 +1017,13 @@ class Compiler:
                         stack_space = max(stack_space, -a.offset)
         return stack_space + stack_space % 16 - 32
 
-    def used_callee(self, instrs: list[instr]) -> list[Reg]:
+    def stack_space(self, p: X86Program) -> int:
+        return max(
+            self.stack_space_block(instrs)
+            for instrs in p.body.values()
+        ) if isinstance(p.body, dict) else self.stack_space_block(p.body)
+
+    def used_callee_block(self, instrs: list[instr]) -> list[Reg]:
         ids = {
             a.id
             for i in instrs if isinstance(i, Instr)
@@ -533,26 +1035,30 @@ class Compiler:
             if id in ids
         ]
 
-    def prelude_and_conclusion_instrs(self, instrs: list[instr]) -> list[instr]:
-        used_callee = self.used_callee(instrs)
-        stack_space = self.stack_space(instrs)
+    def used_callee(self, p: X86Program) -> list[Reg]:
+        return list({
+            a
+            for instrs in p.body.values() if isinstance(p.body, dict)
+            for a in self.used_callee_block(instrs)
+        }) if isinstance(p.body, dict) else self.used_callee_block(p.body)
+
+    def prelude_and_conclusion(self, p: X86Program) -> X86Program:
+        used_callee = self.used_callee(p)
+        stack_space = self.stack_space(p)
         offset = stack_space if stack_space != 0 else len(used_callee) % 2 * 8
-        return [
+        if isinstance(p.body, list):
+            p.body = {label_name('start'): p.body}
+        p.body[label_name('main')] = [
             Instr('pushq', [Reg('rbp')]),
             Instr('movq', [Reg('rsp'), Reg('rbp')]),
             *[Instr('pushq', [a]) for a in used_callee],
             Instr('subq', [Immediate(offset), Reg('rsp')]),
-            *instrs,
+            Jump(label_name('start'))
+        ]
+        p.body[label_name('conclusion')] = [
             Instr('addq', [Immediate(offset), Reg('rsp')]),
             *[Instr('popq', [a]) for a in reversed(used_callee)],
             Instr('popq', [Reg('rbp')]),
             Instr('retq', [])
         ]
-
-    def prelude_and_conclusion(self, p: X86Program) -> X86Program:
-        return X86Program(dict([
-            (l, self.prelude_and_conclusion_instrs(instrs))
-            for l, instrs in p.body.items()
-        ])) if isinstance(p.body, dict) else X86Program(
-            self.prelude_and_conclusion_instrs(p.body)
-        )
+        return p
