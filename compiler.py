@@ -4,16 +4,30 @@ from utils import Begin, Goto, CProgram, generate_name
 import x86_ast
 from x86_ast import *
 import os
-from typing import Sequence
+from dataclasses import dataclass
+from typing import TypeVar, Generic, Callable, Optional, Sequence
 from graph import *
 from priority_queue import PriorityQueue, KeyWithPosition
 
 FLAGS = {
-    'partial_eval': True
+    'partial_eval': True,
 }
 
 Binding = tuple[Name, expr]
 Temporaries = list[Binding]
+
+T = TypeVar('T')
+
+
+@dataclass
+class Promise(Generic[T]):
+    fun: Callable[[], T]
+    _cache: Optional[T] = None
+
+    def force(self) -> T:
+        if self._cache is None:
+            self._cache = self.fun()
+        return self._cache
 
 
 class Compiler:
@@ -397,26 +411,30 @@ class Compiler:
 
     def create_block(
         self,
-        ss: list[stmt],
+        promise: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]]
-    ) -> list[stmt]:
-        match ss:
-            case [Goto()]:
-                return ss
-            case _:
-                label = label_name(generate_name('block'))
-                basic_blocks[label] = ss
-                return [Goto(label)]
+    ) -> Promise[list[stmt]]:
+        @Promise
+        def delay() -> list[stmt]:
+            ss = promise.force()
+            match ss:
+                case [Goto()]:
+                    return ss
+                case _:
+                    label = label_name(generate_name('block'))
+                    basic_blocks[label] = ss
+                    return [Goto(label)]
+        return delay
 
     def explicate_effect(
         self,
         e: expr,
-        cont: list[stmt],
+        cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]]
-    ) -> list[stmt]:
+    ) -> Promise[list[stmt]]:
         match e:
             case Call():
-                return [Expr(e), *cont]
+                return Promise(lambda: [Expr(e), *cont.force()])
             case IfExp(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
                 body = self.explicate_effect(body, goto, basic_blocks)
@@ -435,9 +453,9 @@ class Compiler:
         self,
         value: expr,
         target: expr,
-        cont: list[stmt],
+        cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]]
-    ) -> list[stmt]:
+    ) -> Promise[list[stmt]]:
         match value:
             case IfExp(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
@@ -455,15 +473,15 @@ class Compiler:
                     basic_blocks
                 )
             case _:
-                return [Assign([target], value), *cont]
+                return Promise(lambda: [Assign([target], value), *cont.force()])
 
     def explicate_pred(
         self,
         test: expr,
-        body: list[stmt],
-        orelse: list[stmt],
+        body: Promise[list[stmt]],
+        orelse: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]]
-    ) -> list[stmt]:
+    ) -> Promise[list[stmt]]:
         match test:
             case Constant(bool(value)):
                 return body if value else orelse
@@ -472,7 +490,9 @@ class Compiler:
             case Compare():
                 goto_body = self.create_block(body, basic_blocks)
                 goto_orelse = self.create_block(orelse, basic_blocks)
-                return [If(test, goto_body, goto_orelse)]
+                return Promise(
+                    lambda: [If(test, goto_body.force(), goto_orelse.force())]
+                )
             case IfExp(test_inner, body_inner, orelse_inner):
                 goto_body = self.create_block(body, basic_blocks)
                 goto_orelse = self.create_block(orelse, basic_blocks)
@@ -496,18 +516,18 @@ class Compiler:
                     basic_blocks
                 )
             case _:
-                return [If(
+                return Promise(lambda: [If(
                     Compare(test, [NotEq()], [Constant(False)]),
-                    self.create_block(body, basic_blocks),
-                    self.create_block(orelse, basic_blocks)
-                )]
+                    self.create_block(body, basic_blocks).force(),
+                    self.create_block(orelse, basic_blocks).force()
+                )])
 
     def explicate_stmt(
         self,
         s: stmt,
-        cont: list[stmt],
+        cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]]
-    ) -> list[stmt]:
+    ) -> Promise[list[stmt]]:
         match s:
             case Expr(value):
                 return self.explicate_effect(value, cont, basic_blocks)
@@ -529,20 +549,22 @@ class Compiler:
     def explicate_stmts(
         self,
         ss: list[stmt],
-        cont: list[stmt],
+        cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]]
-    ) -> list[stmt]:
-        body = cont.copy()
+    ) -> Promise[list[stmt]]:
+        body = cont
         for s in reversed(ss):
             body = self.explicate_stmt(s, body, basic_blocks)
         return body
 
     def explicate_control(self, p: Module) -> CProgram:
+        @Promise
+        def cont() -> list[stmt]:
+            return [Return(Constant(0))]
         basic_blocks = {}
-        body = self.explicate_stmts(
-            p.body, [Return(Constant(0))], basic_blocks
-        )
-        basic_blocks[label_name('start')] = body
+        basic_blocks[label_name('start')] = self.explicate_stmts(
+            p.body, cont, basic_blocks
+        ).force()
         return CProgram(basic_blocks)
 
     ############################################################################
@@ -775,9 +797,8 @@ class Compiler:
             g.add_vertex(l)
             for i in instrs:
                 match i:
-                    case Jump(k) | JumpIf(_, k): g.add_edge(l, k)
+                    case Jump(k) | JumpIf(_, k): g.add_edge(k, l)
                     case _: pass
-        g = transpose(g)
         live_before_block = {l: set() for l in g.vertices()}
         afters = []
         for l in topological_sort(g):
@@ -969,11 +990,11 @@ class Compiler:
             case Instr('movq', [src, dst]) if src == dst:
                 return []
             case Instr(
-                'movq', [Immediate(value), dst]
+                'movq', [Immediate(value), Deref(reg_dst, offset_dst)]
             ) if value < -2**31 or value > 2**31 - 1:
                 return [
-                    # Autograder does not recognize `movabsq`
-                    Instr('movq', [Immediate(value), dst])
+                    Instr('movq', [Immediate(value), Reg('rax')]),
+                    Instr('movq', [Reg('rax'), Deref(reg_dst, offset_dst)])
                 ]
             case Instr('movzbq', [src, Deref(reg_dst, offset_dst)]):
                 return [
@@ -1003,6 +1024,30 @@ class Compiler:
         ])) if isinstance(p.body, dict) else X86Program([
             i for i in p.body for i in self.patch_instr(i)
         ])
+
+    ############################################################################
+    # Remove Jumps
+    ############################################################################
+
+    def remove_jumps(self, p: X86Program) -> X86Program:
+        if isinstance(p.body, list):
+            return p
+        g = DirectedAdjList()
+        for l, instrs in p.body.items():
+            g.add_vertex(l)
+            for i in instrs:
+                match i:
+                    case Jump(k) | JumpIf(_, k): g.add_edge(k, l)
+                    case _: pass
+        for l in topological_sort(g):
+            if l not in p.body or len(g.adjacent(l)) != 1:
+                continue
+            k = g.adjacent(l)[0]
+            match p.body[k][-1]:
+                case Jump(_l) if _l == l:
+                    p.body[k] = p.body[k][:-1] + p.body[l]
+                    del p.body[l]
+        return p
 
     ############################################################################
     # Prelude & Conclusion
@@ -1061,4 +1106,4 @@ class Compiler:
             Instr('popq', [Reg('rbp')]),
             Instr('retq', [])
         ]
-        return p
+        return self.remove_jumps(p)
