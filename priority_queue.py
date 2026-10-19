@@ -1,10 +1,11 @@
 from typing import Callable
 
-type Comparator[K] = Callable[[KeyWithPosition[K], KeyWithPosition[K]], bool]
+type _Comparator[K] = Callable[[K, K], bool]
+type _ComparatorWithPosition[K] = _Comparator[KeyWithPosition[K]]
 
 
 class PriorityQueue[K]:
-    def __init__(self, less: Comparator[K]):
+    def __init__(self, less: _ComparatorWithPosition[K]):
         self.heap = Heap([], less, update_position)
         self.get_key_and_pos = {}
 
@@ -36,12 +37,17 @@ class KeyWithPosition[K]:
         return str(self.key) + '@' + repr(self.position)
 
 
-def update_position(key_with_pos, pos):
+def update_position[K](key_with_pos: KeyWithPosition[K], pos: int):
     key_with_pos.position = pos
 
 
-class Heap:
-    def __init__(self, data, less, update):
+class Heap[K]:
+    def __init__(
+        self,
+        data: list[K],
+        less: _Comparator[K],
+        update: Callable[[K, int], None]
+    ):
         self.data = data
         self.less = less
         self.update = update
@@ -51,13 +57,13 @@ class Heap:
             i += 1
         build_max_heap(self)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return repr(self.data[:self.heap_size])
 
-    def maximum(self):
+    def maximum(self) -> K:
         return self.data[0]
 
-    def insert(self, obj):
+    def insert(self, obj: K):
         self.heap_size += 1
         if len(self.data) < self.heap_size:
             self.data.append(obj)
@@ -66,7 +72,7 @@ class Heap:
         self.update(obj, self.heap_size - 1)
         heap_increase_key(self, self.heap_size - 1)
 
-    def extract_max(self):
+    def extract_max(self) -> K:
         assert self.heap_size != 0
         max = self.data[0]
         self.data[0] = self.data[self.heap_size-1]
@@ -76,25 +82,23 @@ class Heap:
         return max
 
 
-def left(i):
+def left(i: int) -> int:
     return 2 * i + 1
 
 
-def right(i):
+def right(i: int) -> int:
     return 2 * (i + 1)
 
 
-def parent(i):
+def parent(i: int) -> int:
     return (i - 1) // 2
 
 
-def swap(A, i, j):
-    tmp = A[i]
-    A[i] = A[j]
-    A[j] = tmp
+def swap[K](A: list[K], i: int, j: int):
+    A[i], A[j] = A[j], A[i]
 
 
-def heap_increase_key(H, i):
+def heap_increase_key[K](H: Heap[K], i: int):
     while i > 0 and H.less(H.data[parent(i)], H.data[i]):
         swap(H.data, i, parent(i))
         H.update(H.data[i], i)
@@ -102,7 +106,7 @@ def heap_increase_key(H, i):
         i = parent(i)
 
 
-def max_heapify(H, i):
+def max_heapify[K](H: Heap[K], i: int):
     l = left(i)
     r = right(i)
     if l < H.heap_size and H.less(H.data[i], H.data[l]):
@@ -118,14 +122,14 @@ def max_heapify(H, i):
         max_heapify(H, largest)
 
 
-def build_max_heap(H):
+def build_max_heap[K](H: Heap[K]):
     H.heap_size = len(H.data)
     last_parent = len(H.data) // 2
     for i in range(last_parent, -1, -1):
         max_heapify(H, i)
 
 
-def heap_sort(H):
+def heap_sort[K](H: Heap[K]):
     build_max_heap(H)
     for i in range(len(H.data)-1, 0, -1):
         swap(H.data, 0, i)
@@ -135,18 +139,13 @@ def heap_sort(H):
         max_heapify(H, 0)
 
 
-def less(x, y):
-    return x < y
-
-
-def ignore_update(obj, pos):
-    pass
+def ignore_update(_obj: object, _pos: int): pass
 
 
 if __name__ == "__main__":
     # test Heap build and extract_max
     L = [4, 3, 5, 1, 2]
-    h = Heap(L, less, ignore_update)
+    h = Heap(L, lambda x, y: x < y, ignore_update)
     for i in range(5, 0, -1):
         assert h.extract_max() == i
 
@@ -159,7 +158,7 @@ if __name__ == "__main__":
 
     # test heap_sort
     L = [4, 3, 5, 1, 2]
-    h = Heap(L, less, ignore_update)
+    h = Heap(L, lambda x, y: x < y, ignore_update)
     heap_sort(h)
     for i in range(0, 5):
         assert L[i] == i + 1
