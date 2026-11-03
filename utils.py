@@ -695,6 +695,7 @@ class Uninitialized(expr):
 class CProgram:
     __match_args__ = ("body",)
     body: dict[str, list[stmt]]
+    var_types: dict[str, Type] = {}
 
     def __str__(self):
         result = ''

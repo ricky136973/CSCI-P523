@@ -4,12 +4,16 @@ import ast
 from dataclasses import dataclass
 from typing import Iterable
 
-from utils import dedent, indent, indent_stmt, label_name
+from utils import Type, dedent, indent, indent_stmt, label_name
 
 
 @dataclass
 class X86Program:
     body: dict[str, list[instr]] | list[instr]
+    var_types: dict[str, Type] = {}
+    used_callee: list[Reg] = []
+    stack_space: int = 0
+    root_space: int = 0
 
     def __str__(self):
         result = ''
