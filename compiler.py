@@ -17,6 +17,7 @@ from dataflow_analysis import analyze_dataflow
 from graph import topological_sort
 from utils import (
     Allocate,
+    AllocateArray,
     Begin,
     BoolType,
     Collect,
@@ -24,6 +25,7 @@ from utils import (
     GlobalValue,
     Goto,
     IntType,
+    ListType,
     TupleType,
     Type,
     VoidType,
@@ -164,6 +166,19 @@ class Compiler:
     def pe_sub(self, left: expr, right: expr) -> expr:
         return self.pe_add(left, self.pe_neg(right))
 
+    def pe_mul(self, left: expr, right: expr) -> expr:
+        match left, right:
+            case Constant(int(value_left)), Constant(int(value_right)):
+                return Constant(value_left * value_right)
+            case (Constant(-1), e) | (e, Constant(-1)):
+                return self.pe_neg(e)
+            case (Constant(1), e) | (e, Constant(1)):
+                return e
+            case (Constant(0), _) | (_, Constant(0)):
+                return Constant(0)
+            case _:
+                return BinOp(left, Mult(), right)
+
     def pe_not_boolop(self, op: boolop) -> boolop:
         match op:
             case And():
@@ -231,6 +246,8 @@ class Compiler:
                 return self.pe_add(left, right)
             case Sub():
                 return self.pe_sub(left, right)
+            case Mult():
+                return self.pe_mul(left, right)
             case _:
                 return BinOp(left, op, right)
 
@@ -300,6 +317,8 @@ class Compiler:
 
     def pe_exp(self, e: expr) -> expr:
         match e:
+            case Constant() | Name():
+                return e
             case Call(func, args):
                 return Call(
                     self.pe_exp(func), [self.pe_exp(arg) for arg in args]
@@ -331,12 +350,16 @@ class Compiler:
                 )
             case Tuple(elts, ctx):
                 return Tuple([self.pe_exp(elt) for elt in elts], ctx)
+            case List(elts, ctx):
+                return List([self.pe_exp(elt) for elt in elts], ctx)
             case Subscript(value, slice, ctx):
                 return Subscript(
                     self.pe_exp(value), self.pe_exp(slice), ctx
                 )
             case _:
-                return e
+                raise Exception(
+                    f"pe_exp: unexpected {repr(e)}"
+                )
 
     def pe_stmt(self, s: stmt) -> stmt:
         match s:
@@ -384,6 +407,8 @@ class Compiler:
 
     def shrink_exp(self, e: expr) -> expr:
         match e:
+            case Constant() | Name():
+                return e
             case Call(func, args):
                 return Call(
                     self.shrink_exp(func),
@@ -410,19 +435,26 @@ class Compiler:
                 )
             case Tuple(elts, ctx):
                 return Tuple([self.shrink_exp(elt) for elt in elts], ctx)
+            case List(elts, ctx):
+                return List([self.shrink_exp(elt) for elt in elts], ctx)
             case Subscript(value, slice, ctx):
                 return Subscript(
                     self.shrink_exp(value), self.shrink_exp(slice), ctx
                 )
             case _:
-                return e
+                raise Exception(
+                    f"shrink_exp: unexpected {repr(e)}"
+                )
 
     def shrink_stmt(self, s: stmt) -> stmt:
         match s:
             case Expr(value):
                 return Expr(self.shrink_exp(value))
             case Assign(targets, value):
-                return Assign(targets, self.shrink_exp(value))
+                return Assign(
+                    [self.shrink_exp(target) for target in targets],
+                    self.shrink_exp(value),
+                )
             case If(test, body, orelse):
                 return If(
                     self.shrink_exp(test),
@@ -446,11 +478,231 @@ class Compiler:
         ])
 
     ############################################################################
+    # Overload Resolution
+    ############################################################################
+
+    def resolve_exp(self, e: expr) -> expr:
+        match e:
+            case Constant() | Name():
+                return e
+            case Call(Name('len'), [arg]):
+                ty = typeof(arg)
+                arg = self.resolve_exp(arg)
+                return Call(
+                    Name('array_len' if isinstance(ty, ListType) else 'len'),
+                    [arg],
+                )
+            case Call(func, args):
+                return Call(
+                    self.resolve_exp(func),
+                    [self.resolve_exp(arg) for arg in args],
+                )
+            case UnaryOp(op, operand):
+                return UnaryOp(op, self.resolve_exp(operand))
+            case BinOp(left, op, right):
+                return BinOp(
+                    self.resolve_exp(left), op, self.resolve_exp(right)
+                )
+            case BoolOp(op, values):
+                return BoolOp(
+                    op, [self.resolve_exp(value) for value in values]
+                )
+            case Compare(left, ops, comparators):
+                return Compare(self.resolve_exp(left), ops, [
+                    self.resolve_exp(comparator) for comparator in comparators
+                ])
+            case IfExp(test, body, orelse):
+                return IfExp(
+                    self.resolve_exp(test),
+                    self.resolve_exp(body),
+                    self.resolve_exp(orelse),
+                )
+            case Tuple(elts, ctx):
+                return Tuple([self.resolve_exp(elt) for elt in elts], ctx)
+            case List(elts, ctx):
+                return List([self.resolve_exp(elt) for elt in elts], ctx)
+            case Subscript(value, slice, Load()):
+                ty = typeof(value)
+                value = self.resolve_exp(value)
+                slice = self.resolve_exp(slice)
+                return (
+                    Call(Name('array_load'), [value, slice])
+                    if isinstance(ty, ListType) else
+                    Subscript(value, slice, Load())
+                )
+            case _:
+                raise Exception(
+                    f"resolve_exp: unexpected {repr(e)}"
+                )
+
+    def resolve_stmt(self, s: stmt) -> stmt:
+        match s:
+            case Expr(value):
+                return Expr(self.resolve_exp(value))
+            case Assign([Subscript(target, slice, Store())], value):
+                ty = typeof(target)
+                target = self.resolve_exp(target)
+                slice = self.resolve_exp(slice)
+                value = self.resolve_exp(value)
+                return (
+                    Expr(Call(Name('array_store'), [target, slice, value]))
+                    if isinstance(ty, ListType) else
+                    Assign([Subscript(target, slice, Store())], value)
+                )
+            case Assign(targets, value):
+                return Assign(
+                    [self.resolve_exp(target) for target in targets],
+                    self.resolve_exp(value),
+                )
+            case If(test, body, orelse):
+                return If(
+                    self.resolve_exp(test),
+                    [self.resolve_stmt(s) for s in body],
+                    [self.resolve_stmt(s) for s in orelse],
+                )
+            case While(test, body, orelse):
+                return While(
+                    self.resolve_exp(test),
+                    [self.resolve_stmt(s) for s in body],
+                    [self.resolve_stmt(s) for s in orelse],
+                )
+            case _:
+                raise Exception(
+                    f"resolve_stmt: unexpected {repr(s)}"
+                )
+
+    def resolve(self, p: Module) -> Module:
+        return Module([
+            self.resolve_stmt(s) for s in p.body
+        ])
+
+    ############################################################################
+    # Bounds Checking
+    ############################################################################
+
+    def cb_exp(self, e: expr) -> expr:
+        match e:
+            case Constant() | Name():
+                return e
+            case Call(Name('array_load'), [value, slice]):
+                array = Name(generate_name('array'))
+                index = Name(generate_name('index'))
+                result = Name(generate_name('result'))
+                return Begin([
+                    Assign([array], self.cb_exp(value)),
+                    Assign([index], self.cb_exp(slice)),
+                    If(
+                        Compare(index, [GtE()], [Constant(0)]),
+                        [
+                            If(
+                                Compare(index, [Lt()], [
+                                    Call(Name('array_len'), [array])
+                                ]),
+                                [Assign(
+                                    [result],
+                                    Call(Name('array_load'), [array, index]),
+                                )],
+                                [Expr(Call(Name('exit'), []))],
+                            ),
+                        ],
+                        [Expr(Call(Name('exit'), []))],
+                    ),
+                ], result)
+            case Call(Name('array_store'), [target, slice, value]):
+                array = Name(generate_name('array'))
+                index = Name(generate_name('index'))
+                result = Name(generate_name('result'))
+                return Begin([
+                    Assign([array], self.cb_exp(target)),
+                    Assign([index], self.cb_exp(slice)),
+                    Assign([result], self.cb_exp(value)),
+                    If(
+                        Compare(index, [GtE()], [Constant(0)]),
+                        [
+                            If(
+                                Compare(index, [Lt()], [
+                                    Call(Name('array_len'), [array])
+                                ]),
+                                [Expr(Call(Name('array_store'), [
+                                    array, index, result
+                                ]))],
+                                [Expr(Call(Name('exit'), []))],
+                            ),
+                        ],
+                        [Expr(Call(Name('exit'), []))],
+                    ),
+                ], Constant(0))
+            case Call(func, args):
+                return Call(
+                    self.cb_exp(func),
+                    [self.cb_exp(arg) for arg in args],
+                )
+            case UnaryOp(op, operand):
+                return UnaryOp(op, self.cb_exp(operand))
+            case BinOp(left, op, right):
+                return BinOp(self.cb_exp(left), op, self.cb_exp(right))
+            case BoolOp(op, values):
+                return BoolOp(op, [self.cb_exp(value) for value in values])
+            case Compare(left, ops, comparators):
+                return Compare(self.cb_exp(left), ops, [
+                    self.cb_exp(comparator) for comparator in comparators
+                ])
+            case IfExp(test, body, orelse):
+                return IfExp(
+                    self.cb_exp(test),
+                    self.cb_exp(body),
+                    self.cb_exp(orelse),
+                )
+            case Tuple(elts, ctx):
+                return Tuple([self.cb_exp(elt) for elt in elts], ctx)
+            case List(elts, ctx):
+                return List([self.cb_exp(elt) for elt in elts], ctx)
+            case Subscript(value, slice, ctx):
+                return Subscript(self.cb_exp(value), self.cb_exp(slice), ctx)
+            case _:
+                raise Exception(
+                    f"cb_exp: unexpected {repr(e)}"
+                )
+
+    def cb_stmt(self, s: stmt) -> stmt:
+        match s:
+            case Expr(value):
+                return Expr(self.cb_exp(value))
+            case Assign(targets, value):
+                return Assign(
+                    [self.cb_exp(target) for target in targets],
+                    self.cb_exp(value),
+                )
+            case If(test, body, orelse):
+                return If(
+                    self.cb_exp(test),
+                    [self.cb_stmt(s) for s in body],
+                    [self.cb_stmt(s) for s in orelse],
+                )
+            case While(test, body, orelse):
+                return While(
+                    self.cb_exp(test),
+                    [self.cb_stmt(s) for s in body],
+                    [self.cb_stmt(s) for s in orelse],
+                )
+            case _:
+                raise Exception(
+                    f"cb_stmt: unexpected {repr(s)}"
+                )
+
+    def check_bounds(self, p: Module) -> Module:
+        return Module([
+            self.cb_stmt(s) for s in p.body
+        ])
+
+    ############################################################################
     # Expose Allocations
     ############################################################################
 
     def ea_exp(self, e: expr) -> expr:
         match e:
+            case Constant() | Name():
+                return e
             case Call(func, args):
                 return Call(
                     self.ea_exp(func), [self.ea_exp(arg) for arg in args]
@@ -498,10 +750,45 @@ class Compiler:
                         for i, (tmp, _) in enumerate(tmps)
                     ],
                 ], result)
+            case List(elts, Load()):
+                length = len(elts)
+                size = length * 8 + 8
+                tmps = [
+                    (Name(generate_name('init')), self.ea_exp(elt))
+                    for elt in elts
+                ]
+                result = Name(generate_name('alloc'))
+                return Begin([
+                    *[Assign([tmp], e) for tmp, e in tmps],
+                    If(
+                        Compare(
+                            BinOp(
+                                GlobalValue('free_ptr'), Add(), Constant(size)
+                            ),
+                            [Lt()],
+                            [GlobalValue('fromspace_end')],
+                        ),
+                        [Expr(Constant(0))],
+                        [Collect(size)],
+                    ),
+                    Assign([result], AllocateArray(length, typeof(e))),
+                    *[
+                        Expr(Call(
+                            Name('array_store'), [result, Constant(i), tmp]
+                        ))
+                        for i, (tmp, _) in enumerate(tmps)
+                    ],
+                ], result)
             case Subscript(value, slice, ctx):
                 return Subscript(self.ea_exp(value), self.ea_exp(slice), ctx)
+            case Begin(body, result):
+                return Begin(
+                    [self.ea_stmt(s) for s in body], self.ea_exp(result)
+                )
             case _:
-                return e
+                raise Exception(
+                    f"ea_exp: unexpected {repr(e)}"
+                )
 
     def ea_stmt(self, s: stmt) -> stmt:
         match s:
@@ -551,7 +838,7 @@ class Compiler:
         match e:
             case Constant() | Name() | GlobalValue():
                 return e, []
-            case Allocate():
+            case Allocate() | AllocateArray():
                 return self.rco_atom(e, [], need_atomic)
             case Call(func, args):
                 func, tmps_body = self.rco_exp(func, True)
@@ -864,6 +1151,8 @@ class Compiler:
                 return 'addq'
             case Sub():
                 return 'subq'
+            case Mult():
+                return 'imulq'
             case _:
                 raise Exception(
                     f"select_op: unexpected {repr(op)}"
@@ -892,6 +1181,7 @@ class Compiler:
         BUILTIN_FUNCTIONS = {
             'input_int': 'read_int',
             'print': 'print_int',
+            'exit': 'exit',
         }
         match e:
             case Constant() | Name() | GlobalValue():
@@ -899,11 +1189,54 @@ class Compiler:
                     Instr('movq', [self.select_arg(e), Reg('rax')])
                 ]
             case Call(Name('len'), [arg]):
+                MASK = ((1 << 6) - 1) << 1
                 return [
                     Instr('movq', [self.select_arg(arg), Reg('r11')]),
                     Instr('movq', [Deref('r11', 0), Reg('rax')]),
-                    Instr('andq', [Immediate(0b1111110), Reg('rax')]),
+                    Instr('andq', [Immediate(MASK), Reg('rax')]),
                     Instr('sarq', [Immediate(1), Reg('rax')]),
+                ]
+            case Call(Name('array_len'), [arg]):
+                MASK = ((1 << 60) - 1) << 2
+                return [
+                    Instr('movq', [self.select_arg(arg), Reg('r11')]),
+                    Instr('movq', [Deref('r11', 0), Reg('rax')]),
+                    Instr('movq', [Immediate(MASK), Reg('rcx')]),
+                    Instr('andq', [Reg('rcx'), Reg('rax')]),
+                    Instr('sarq', [Immediate(2), Reg('rax')]),
+                ]
+            case Call(Name('array_load'), [value, Constant(int(slice))]):
+                return [
+                    Instr('movq', [self.select_arg(value), Reg('r11')]),
+                    Instr('movq', [Deref('r11', 8 * slice + 8), Reg('rax')]),
+                ]
+            case Call(Name('array_load'), [value, slice]):
+                return [
+                    Instr('movq', [self.select_arg(slice), Reg('r11')]),
+                    Instr('salq', [Immediate(3), Reg('r11')]),
+                    Instr('addq', [self.select_arg(value), Reg('r11')]),
+                    Instr('movq', [Deref('r11', 8), Reg('rax')]),
+                ]
+            case Call(
+                Name('array_store'), [target, Constant(int(slice)), value]
+            ):
+                return [
+                    Instr('movq', [self.select_arg(target), Reg('r11')]),
+                    Instr('movq', [
+                        self.select_arg(value), Deref('r11', 8 * slice + 8)
+                    ]),
+                ]
+            case Call(Name('array_store'), [target, slice, value]):
+                return [
+                    Instr('movq', [self.select_arg(slice), Reg('r11')]),
+                    Instr('salq', [Immediate(3), Reg('r11')]),
+                    Instr('addq', [self.select_arg(target), Reg('r11')]),
+                    Instr('movq', [self.select_arg(value), Deref('r11', 8)]),
+                ]
+            case Call(Name('exit'), []):
+                return [
+                    Instr('movq', [Immediate(255), Reg('rdi')]),
+                    Callq('exit', 1),
                 ]
             case Call(Name(id), args) if id in BUILTIN_FUNCTIONS:
                 func = BUILTIN_FUNCTIONS[id]
@@ -950,10 +1283,24 @@ class Compiler:
                 size = length * 8 + 8
                 tag = 0
                 for ty in types:
-                    tag = (tag << 1) | (0 if isinstance(
-                        ty, (IntType, BoolType, VoidType)
-                    ) else 1)
+                    tag = (tag << 1) | int(
+                        not isinstance(ty, (IntType, BoolType, VoidType))
+                    )
                 tag = (tag << 6) | length
+                tag = (tag << 1) | 1
+                return [
+                    Instr('movq', [Global('free_ptr'), Reg('r11')]),
+                    Instr('addq', [Immediate(size), Global('free_ptr')]),
+                    Instr('movq', [Immediate(tag), Deref('r11', 0)]),
+                    Instr('movq', [Reg('r11'), Reg('rax')]),
+                ]
+            case AllocateArray(length, ty):
+                size = length * 8 + 8
+                tag = 1
+                tag = (tag << 60) | length
+                tag = (tag << 1) | int(
+                    not isinstance(ty, (IntType, BoolType, VoidType))
+                )
                 tag = (tag << 1) | 1
                 return [
                     Instr('movq', [Global('free_ptr'), Reg('r11')]),
@@ -996,10 +1343,12 @@ class Compiler:
                 return self.select_exp(value)
             case Assign([Name(id)], value):
                 return self.select_assign(id, value)
-            case Assign([Subscript(value, Constant(int(slice)), Store())], e):
+            case Assign(
+                [Subscript(target, Constant(int(slice)), Store())], value
+            ):
                 return [
-                    *self.select_exp(e),
-                    Instr('movq', [self.select_arg(value), Reg('r11')]),
+                    *self.select_exp(value),
+                    Instr('movq', [self.select_arg(target), Reg('r11')]),
                     Instr('movq', [Reg('rax'), Deref('r11', 8 * slice + 8)]),
                 ]
             case Return(value):
@@ -1155,11 +1504,42 @@ class Compiler:
                         if isinstance(dst, location):
                             const[dst] = imm
                         return Instr('movq', [imm, dst])
+            case 'imulq':
+                src0, src1 = src
+                if isinstance(src0, Immediate):
+                    if isinstance(src1, Immediate):
+                        imm = Immediate(src1.value * src0.value)
+                        if isinstance(dst, location):
+                            const[dst] = imm
+                        return Instr('movq', [imm, dst])
+                    elif src0.value == 0:
+                        imm = Immediate(0)
+                        if isinstance(dst, location):
+                            const[dst] = imm
+                        return Instr('movq', [imm, dst])
+                    elif src0.value == 1:
+                        return None
+                    elif src0.value == -1:
+                        return Instr('negq', [dst])
+            case 'salq':
+                src0, src1 = src
+                if isinstance(src0, Immediate):
+                    if isinstance(src1, Immediate):
+                        imm = Immediate(
+                            (src1.value << src0.value) & ((1 << 64) - 1)
+                        )
+                        if isinstance(dst, location):
+                            const[dst] = imm
+                        return Instr('movq', [imm, dst])
+                    elif src0.value == 0:
+                        return None
             case 'sarq':
                 src0, src1 = src
                 if isinstance(src0, Immediate):
                     if isinstance(src1, Immediate):
-                        imm = Immediate(src1.value >> src0.value)
+                        imm = Immediate(
+                            (src1.value >> src0.value) & ((1 << 64) - 1)
+                        )
                         if isinstance(dst, location):
                             const[dst] = imm
                         return Instr('movq', [imm, dst])
