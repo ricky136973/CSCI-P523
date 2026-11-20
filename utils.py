@@ -628,7 +628,7 @@ def generate_name(name):
 # AST classes
 ################################################################################
 
-class Type:
+class Type(expr):
     pass
 
 

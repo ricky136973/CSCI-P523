@@ -4,11 +4,13 @@ import sys
 from ast import *
 from dataclasses import dataclass
 from typing import (
+    Any,
     Callable,
     Generic,
     Optional,
     Protocol,
     TypeVar,
+    cast,
     runtime_checkable,
 )
 
@@ -21,11 +23,13 @@ from utils import (
     Begin,
     BoolType,
     Collect,
-    CProgram,
+    CProgramDefs,
+    FunRef,
     GlobalValue,
     Goto,
     IntType,
     ListType,
+    TailCall,
     TupleType,
     Type,
     VoidType,
@@ -41,6 +45,44 @@ FLAGS = {
 
 Binding = tuple[Name, expr]
 Temporaries = list[Binding]
+
+
+class CFunctionDef(FunctionDef):
+    args: list[tuple[str, Type]]  # type: ignore
+    body: dict[str, list[stmt]]  # type: ignore
+    returns: Optional[Type]  # type: ignore
+    var_types: dict[str, Type]
+
+    def __init__(
+        self,
+        name: str,
+        args: list[tuple[str, Type]],
+        body: dict[str, list[stmt]],
+        returns: Optional[Type],
+        var_types: dict[str, Type] = {},
+    ):
+        super().__init__(
+            name, cast(Any, args), cast(Any, body), [], returns
+        )
+        self.var_types = var_types
+
+
+class X86FunctionDef(CFunctionDef):
+    body: dict[str, list[instr]]  # type: ignore
+    used_callee: list[Reg] = []
+    stack_space: int = 0
+    root_space: int = 0
+
+    def __init__(
+        self,
+        name: str,
+        body: dict[str, list[instr]],
+        var_types: dict[str, Type] = {},
+    ):
+        super().__init__(
+            name, [], cast(Any, body), IntType(), var_types
+        )
+
 
 K = TypeVar('K')
 V = TypeVar('V')
@@ -67,7 +109,7 @@ else:
     class UndirectedAdjList(_UndirectedAdjList, Generic[V]):
         pass
 
-CALL_ARG_REGS = [
+PARAM_REGS = [
     'rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9'
 ]
 
@@ -78,6 +120,10 @@ CALLER_SAVED_REGS = [
 CALLEE_SAVED_REGS = [
     'rsp', 'rbp', 'rbx', 'r12', 'r13', 'r14', 'r15'
 ]
+
+ROOT_TYPES = (
+    TupleType, ListType
+)
 
 
 @dataclass
@@ -379,6 +425,16 @@ class Compiler:
                     [self.pe_stmt(s) for s in body],
                     [self.pe_stmt(s) for s in orelse],
                 )
+            case Return(value):
+                return s if value is None else Return(self.pe_exp(value))
+            case FunctionDef(name, args, body, decorator_list, returns):
+                return FunctionDef(
+                    name,
+                    args,
+                    [self.pe_stmt(s) for s in body],
+                    decorator_list,
+                    returns,
+                )
             case _:
                 raise Exception(
                     f"pe_stmt: unexpected {repr(s)}"
@@ -467,14 +523,128 @@ class Compiler:
                     [self.shrink_stmt(s) for s in body],
                     [self.shrink_stmt(s) for s in orelse],
                 )
+            case Return(value):
+                return s if value is None else Return(self.shrink_exp(value))
             case _:
                 raise Exception(
                     f"shrink_stmt: unexpected {repr(s)}"
                 )
 
     def shrink(self, p: Module) -> Module:
+        defs: list[stmt] = [
+            FunctionDef(
+                f.name,
+                f.args,
+                [self.shrink_stmt(stmt) for stmt in f.body],
+                f.decorator_list,
+                f.returns,
+            )
+            for f in p.body if isinstance(f, FunctionDef)
+        ]
+        body = [
+            self.shrink_stmt(s)
+            for s in p.body if not isinstance(s, FunctionDef)
+        ] + [Return(Constant(0))]
         return Module([
-            self.shrink_stmt(s) for s in p.body
+            *defs,
+            FunctionDef('main', cast(Any, []), body, [], IntType()),
+        ])
+
+    ############################################################################
+    # Reveal Functions
+    ############################################################################
+
+    def get_env(self, p: Module) -> dict[str, FunctionDef]:
+        return {
+            f.name: f for f in p.body if isinstance(f, FunctionDef)
+        }
+
+    def rf_exp(self, e: expr, env: dict[str, FunctionDef]) -> expr:
+        match e:
+            case Name(id) if id in env:
+                f = env[id]
+                return FunRef(f.name, len(cast(Any, f.args)))
+            case Constant() | Name():
+                return e
+            case Call(func, args):
+                return Call(
+                    self.rf_exp(func, env),
+                    [self.rf_exp(arg, env) for arg in args],
+                )
+            case UnaryOp(op, operand):
+                return UnaryOp(op, self.rf_exp(operand, env))
+            case BinOp(left, op, right):
+                return BinOp(
+                    self.rf_exp(left, env), op, self.rf_exp(right, env)
+                )
+            case BoolOp(op, values):
+                return BoolOp(
+                    op, [self.rf_exp(value, env) for value in values]
+                )
+            case Compare(left, ops, comparators):
+                return Compare(self.rf_exp(left, env), ops, [
+                    self.rf_exp(comparator, env) for comparator in comparators
+                ])
+            case IfExp(test, body, orelse):
+                return IfExp(
+                    self.rf_exp(test, env),
+                    self.rf_exp(body, env),
+                    self.rf_exp(orelse, env),
+                )
+            case Tuple(elts, ctx):
+                return Tuple([self.rf_exp(elt, env) for elt in elts], ctx)
+            case List(elts, ctx):
+                return List([self.rf_exp(elt, env) for elt in elts], ctx)
+            case Subscript(value, slice, ctx):
+                return Subscript(
+                    self.rf_exp(value, env), self.rf_exp(
+                        slice, env), ctx
+                )
+            case _:
+                raise Exception(
+                    f"rf_exp: unexpected {repr(e)}"
+                )
+
+    def rf_stmt(self, s: stmt, env: dict[str, FunctionDef]) -> stmt:
+        match s:
+            case Expr(value):
+                return Expr(self.rf_exp(value, env))
+            case Assign(targets, value):
+                return Assign(
+                    [self.rf_exp(target, env) for target in targets],
+                    self.rf_exp(value, env),
+                )
+            case If(test, body, orelse):
+                return If(
+                    self.rf_exp(test, env),
+                    [self.rf_stmt(s, env) for s in body],
+                    [self.rf_stmt(s, env) for s in orelse],
+                )
+            case While(test, body, orelse):
+                return While(
+                    self.rf_exp(test, env),
+                    [self.rf_stmt(s, env) for s in body],
+                    [self.rf_stmt(s, env) for s in orelse],
+                )
+            case Return(value):
+                return s if value is None else Return(self.rf_exp(value, env))
+            case FunctionDef(name, args, body, decorator_list, returns):
+                return FunctionDef(
+                    name,
+                    args,
+                    [self.rf_stmt(s, env) for s in body],
+                    decorator_list,
+                    returns,
+                )
+            case _:
+                raise Exception(
+                    f"rf_stmt: unexpected {repr(s)}"
+                )
+
+    def reveal_functions(self, p: Module) -> Module:
+        env = self.get_env(p)
+        return Module([
+            self.rf_stmt(s, env) for s in p.body
         ])
 
     ############################################################################
@@ -483,7 +653,7 @@ class Compiler:
 
     def resolve_exp(self, e: expr) -> expr:
         match e:
-            case Constant() | Name():
+            case Constant() | Name() | FunRef():
                 return e
             case Call(Name('len'), [arg]):
                 ty = typeof(arg)
@@ -566,6 +736,16 @@ class Compiler:
                     [self.resolve_stmt(s) for s in body],
                     [self.resolve_stmt(s) for s in orelse],
                 )
+            case Return(value):
+                return s if value is None else Return(self.resolve_exp(value))
+            case FunctionDef(name, args, body, decorator_list, returns):
+                return FunctionDef(
+                    name,
+                    args,
+                    [self.resolve_stmt(s) for s in body],
+                    decorator_list,
+                    returns,
+                )
             case _:
                 raise Exception(
                     f"resolve_stmt: unexpected {repr(s)}"
@@ -582,7 +762,7 @@ class Compiler:
 
     def cb_exp(self, e: expr) -> expr:
         match e:
-            case Constant() | Name():
+            case Constant() | Name() | FunRef():
                 return e
             case Call(Name('array_load'), [value, slice]):
                 array = Name(generate_name('array'))
@@ -685,6 +865,16 @@ class Compiler:
                     [self.cb_stmt(s) for s in body],
                     [self.cb_stmt(s) for s in orelse],
                 )
+            case Return(value):
+                return s if value is None else Return(self.cb_exp(value))
+            case FunctionDef(name, args, body, decorator_list, returns):
+                return FunctionDef(
+                    name,
+                    args,
+                    [self.cb_stmt(s) for s in body],
+                    decorator_list,
+                    returns,
+                )
             case _:
                 raise Exception(
                     f"cb_stmt: unexpected {repr(s)}"
@@ -696,12 +886,114 @@ class Compiler:
         ])
 
     ############################################################################
+    # Limit Functions
+    ############################################################################
+
+    def limit_exp(self, e: expr) -> expr:
+        match e:
+            case Constant() | Name() | FunRef():
+                return e
+            case Call(func, args):
+                if len(args) > 6:
+                    args = [*args[:5], Tuple(args[5:], Load())]
+                return Call(
+                    self.limit_exp(func),
+                    [self.limit_exp(arg) for arg in args],
+                )
+            case UnaryOp(op, operand):
+                return UnaryOp(op, self.limit_exp(operand))
+            case BinOp(left, op, right):
+                return BinOp(
+                    self.limit_exp(left), op, self.limit_exp(right)
+                )
+            case BoolOp(op, values):
+                return BoolOp(
+                    op, [self.limit_exp(value) for value in values]
+                )
+            case Compare(left, ops, comparators):
+                return Compare(self.limit_exp(left), ops, [
+                    self.limit_exp(comparator) for comparator in comparators
+                ])
+            case IfExp(test, body, orelse):
+                return IfExp(
+                    self.limit_exp(test),
+                    self.limit_exp(body),
+                    self.limit_exp(orelse),
+                )
+            case Tuple(elts, ctx):
+                return Tuple([self.limit_exp(elt) for elt in elts], ctx)
+            case List(elts, ctx):
+                return List([self.limit_exp(elt) for elt in elts], ctx)
+            case Subscript(value, slice, ctx):
+                return Subscript(
+                    self.limit_exp(value), self.limit_exp(slice), ctx
+                )
+            case _:
+                raise Exception(
+                    f"limit_exp: unexpected {repr(e)}"
+                )
+
+    def limit_stmt(self, s: stmt) -> stmt:
+        match s:
+            case Expr(value):
+                return Expr(self.limit_exp(value))
+            case Assign(targets, value):
+                return Assign(
+                    [self.limit_exp(target) for target in targets],
+                    self.limit_exp(value),
+                )
+            case If(test, body, orelse):
+                return If(
+                    self.limit_exp(test),
+                    [self.limit_stmt(s) for s in body],
+                    [self.limit_stmt(s) for s in orelse],
+                )
+            case While(test, body, orelse):
+                return While(
+                    self.limit_exp(test),
+                    [self.limit_stmt(s) for s in body],
+                    [self.limit_stmt(s) for s in orelse],
+                )
+            case Return(value):
+                return s if value is None else Return(self.limit_exp(value))
+            case FunctionDef(name, args, body, decorator_list, returns):
+                args = cast(list[tuple[str, Type]], args)
+                if len(args) > 6:
+                    body = [
+                        Assign(
+                            [Name(id)],
+                            Subscript(Name('args'), Constant(i), Load()),
+                        )
+                        for i, (id, _) in enumerate(args[5:])
+                    ] + body
+                    args = [
+                        *args[:5],
+                        ('args', TupleType([ty for _, ty in args[5:]])),
+                    ]
+                return FunctionDef(
+                    name,
+                    cast(Any, args),
+                    [self.limit_stmt(s) for s in body],
+                    decorator_list,
+                    returns,
+                )
+            case _:
+                raise Exception(
+                    f"limit_stmt: unexpected {repr(s)}"
+                )
+
+    def limit_functions(self, p: Module) -> Module:
+        return Module([
+            self.limit_stmt(s) for s in p.body
+        ])
+
+    ############################################################################
     # Expose Allocations
     ############################################################################
 
     def ea_exp(self, e: expr) -> expr:
         match e:
-            case Constant() | Name():
+            case Constant() | Name() | FunRef():
                 return e
             case Call(func, args):
                 return Call(
@@ -808,6 +1100,16 @@ class Compiler:
                     [self.ea_stmt(s) for s in body],
                     [self.ea_stmt(s) for s in orelse],
                 )
+            case Return(value):
+                return s if value is None else Return(self.ea_exp(value))
+            case FunctionDef(name, args, body, decorator_list, returns):
+                return FunctionDef(
+                    name,
+                    args,
+                    [self.ea_stmt(s) for s in body],
+                    decorator_list,
+                    returns,
+                )
             case _:
                 raise Exception(
                     f"ea_stmt: unexpected {repr(s)}"
@@ -838,7 +1140,7 @@ class Compiler:
         match e:
             case Constant() | Name() | GlobalValue():
                 return e, []
-            case Allocate() | AllocateArray():
+            case Allocate() | AllocateArray() | FunRef():
                 return self.rco_atom(e, [], need_atomic)
             case Call(func, args):
                 func, tmps_body = self.rco_exp(func, True)
@@ -870,7 +1172,7 @@ class Compiler:
                     need_atomic,
                 )
             case IfExp(test, body, orelse):
-                test, tmps = self.rco_exp(test, False)
+                test, tmps = self.rco_pred(test)
                 body, tmps_body = self.rco_exp(body, need_atomic)
                 body = Begin(
                     self.tmps_to_stmts(tmps_body), body
@@ -903,6 +1205,12 @@ class Compiler:
                     f"rco_exp: unexpected {repr(e)}"
                 )
 
+    def rco_pred(self, test: expr) -> tuple[expr, Temporaries]:
+        test, tmps = self.rco_exp(test, False)
+        if not isinstance(test, (Compare, IfExp, Begin)):
+            test, tmps = self.rco_atom(test, tmps, True)
+        return test, tmps
+
     def rco_stmt(self, s: stmt) -> list[stmt]:
         match s:
             case Expr(value):
@@ -918,14 +1226,14 @@ class Compiler:
                     Assign(targets, value),
                 ]
             case If(test, body, orelse):
-                test, tmps = self.rco_exp(test, False)
+                test, tmps = self.rco_pred(test)
                 return [If(
                     Begin(self.tmps_to_stmts(tmps), test),
                     [s for s in body for s in self.rco_stmt(s)],
                     [s for s in orelse for s in self.rco_stmt(s)],
                 )]
             case While(test, body, orelse):
-                test, tmps = self.rco_exp(test, False)
+                test, tmps = self.rco_pred(test)
                 return [While(
                     Begin(self.tmps_to_stmts(tmps), test),
                     [s for s in body for s in self.rco_stmt(s)],
@@ -933,6 +1241,22 @@ class Compiler:
                 )]
             case Collect():
                 return [s]
+            case Return(value):
+                if value is None:
+                    value = Constant(0)
+                value, tmps = self.rco_exp(value, False)
+                return [
+                    *self.tmps_to_stmts(tmps),
+                    Return(value),
+                ]
+            case FunctionDef(name, args, body, decorator_list, returns):
+                return [FunctionDef(
+                    name,
+                    args,
+                    [s for s in body for s in self.rco_stmt(s)],
+                    decorator_list,
+                    returns
+                )]
             case _:
                 raise Exception(
                     f"rco_stmt: unexpected {repr(s)}"
@@ -971,7 +1295,7 @@ class Compiler:
         basic_blocks: dict[str, list[stmt]],
     ) -> Promise[list[stmt]]:
         match e:
-            case Call() | Allocate():
+            case Call() | Allocate() | AllocateArray():
                 return Promise(lambda: [Expr(e), *cont.force()])
             case IfExp(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
@@ -1053,20 +1377,33 @@ class Compiler:
                     ),
                     basic_blocks,
                 )
-            case Subscript():
-                tmp = Name(generate_name('tmp'))
-                return Promise(lambda: [
-                    Assign([tmp], test),
-                    *self.explicate_pred(
-                        tmp, body, orelse, basic_blocks
-                    ).force(),
-                ])
             case _:
                 return Promise(lambda: [If(
                     Compare(test, [NotEq()], [Constant(False)]),
                     self.create_block(body, basic_blocks).force(),
                     self.create_block(orelse, basic_blocks).force(),
                 )])
+
+    def explicate_tail(
+        self,
+        value: expr,
+        basic_blocks: dict[str, list[stmt]],
+    ) -> Promise[list[stmt]]:
+        match value:
+            case Call(func, args):
+                return Promise(lambda: [TailCall(func, args)])
+            case IfExp(test, body, orelse):
+                body = self.explicate_tail(body, basic_blocks)
+                orelse = self.explicate_tail(orelse, basic_blocks)
+                return self.explicate_pred(test, body, orelse, basic_blocks)
+            case Begin(body, result):
+                return self.explicate_stmts(
+                    body,
+                    self.explicate_tail(result, basic_blocks),
+                    basic_blocks,
+                )
+            case _:
+                return Promise(lambda: [Return(value)])
 
     def explicate_stmt(
         self,
@@ -1079,6 +1416,10 @@ class Compiler:
                 return self.explicate_effect(value, cont, basic_blocks)
             case Assign([target], value):
                 return self.explicate_assign(value, target, cont, basic_blocks)
+            case Return(value):
+                if value is None:
+                    value = Constant(0)
+                return self.explicate_tail(value, basic_blocks)
             case If(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
                 return self.explicate_pred(
@@ -1100,6 +1441,10 @@ class Compiler:
                 return start
             case Collect():
                 return Promise(lambda: [s, *cont.force()])
+            case Return(value):
+                if value is None:
+                    value = Constant(0)
+                return self.explicate_tail(value, basic_blocks)
             case _:
                 raise Exception(
                     f"explicate_stmt: unexpected {repr(s)}"
@@ -1116,15 +1461,23 @@ class Compiler:
             body = self.explicate_stmt(s, body, basic_blocks)
         return body
 
-    def explicate_control(self, p: Module) -> CProgram:
-        @Promise
-        def cont() -> list[stmt]:
-            return [Return(Constant(0))]
+    def explicate_function(self, f: FunctionDef) -> CFunctionDef:
         basic_blocks = {}
-        basic_blocks[label_name('start')] = self.explicate_stmts(
-            p.body, cont, basic_blocks
+        basic_blocks[label_name(f'{f.name}_start')] = self.explicate_stmts(
+            f.body, Promise(lambda: [Return(Constant(0))]), basic_blocks
         ).force()
-        return CProgram(basic_blocks)
+        return CFunctionDef(
+            f.name,
+            cast(Any, f.args),
+            basic_blocks,
+            cast(Any, f.returns)
+        )
+
+    def explicate_control(self, p: Module) -> CProgramDefs:
+        return CProgramDefs([
+            self.explicate_function(f)
+            for f in p.body if isinstance(f, FunctionDef)
+        ])
 
     ############################################################################
     # Select Instructions
@@ -1177,18 +1530,16 @@ class Compiler:
                     f"select_cmp: unexpected {repr(op)}"
                 )
 
-    def select_exp(self, e: expr) -> list[instr]:
+    def select_call(self, id: str, args: list[expr]) -> list[instr]:
         BUILTIN_FUNCTIONS = {
             'input_int': 'read_int',
             'print': 'print_int',
             'exit': 'exit',
         }
-        match e:
-            case Constant() | Name() | GlobalValue():
-                return [
-                    Instr('movq', [self.select_arg(e), Reg('rax')])
-                ]
-            case Call(Name('len'), [arg]):
+        if id == 'exit' and len(args) == 0:
+            args = [Constant(255)]
+        match id, args:
+            case 'len', [arg]:
                 MASK = ((1 << 6) - 1) << 1
                 return [
                     Instr('movq', [self.select_arg(arg), Reg('r11')]),
@@ -1196,7 +1547,7 @@ class Compiler:
                     Instr('andq', [Immediate(MASK), Reg('rax')]),
                     Instr('sarq', [Immediate(1), Reg('rax')]),
                 ]
-            case Call(Name('array_len'), [arg]):
+            case 'array_len', [arg]:
                 MASK = ((1 << 60) - 1) << 2
                 return [
                     Instr('movq', [self.select_arg(arg), Reg('r11')]),
@@ -1205,48 +1556,58 @@ class Compiler:
                     Instr('andq', [Reg('rcx'), Reg('rax')]),
                     Instr('sarq', [Immediate(2), Reg('rax')]),
                 ]
-            case Call(Name('array_load'), [value, Constant(int(slice))]):
+            case 'array_load', [value, Constant(int(slice))]:
                 return [
                     Instr('movq', [self.select_arg(value), Reg('r11')]),
                     Instr('movq', [Deref('r11', 8 * slice + 8), Reg('rax')]),
                 ]
-            case Call(Name('array_load'), [value, slice]):
+            case 'array_load', [value, slice]:
                 return [
                     Instr('movq', [self.select_arg(slice), Reg('r11')]),
                     Instr('salq', [Immediate(3), Reg('r11')]),
                     Instr('addq', [self.select_arg(value), Reg('r11')]),
                     Instr('movq', [Deref('r11', 8), Reg('rax')]),
                 ]
-            case Call(
-                Name('array_store'), [target, Constant(int(slice)), value]
-            ):
+            case 'array_store', [target, Constant(int(slice)), value]:
                 return [
                     Instr('movq', [self.select_arg(target), Reg('r11')]),
                     Instr('movq', [
                         self.select_arg(value), Deref('r11', 8 * slice + 8)
                     ]),
                 ]
-            case Call(Name('array_store'), [target, slice, value]):
+            case 'array_store', [target, slice, value]:
                 return [
                     Instr('movq', [self.select_arg(slice), Reg('r11')]),
                     Instr('salq', [Immediate(3), Reg('r11')]),
                     Instr('addq', [self.select_arg(target), Reg('r11')]),
                     Instr('movq', [self.select_arg(value), Deref('r11', 8)]),
                 ]
-            case Call(Name('exit'), []):
-                return [
-                    Instr('movq', [Immediate(255), Reg('rdi')]),
-                    Callq('exit', 1),
-                ]
-            case Call(Name(id), args) if id in BUILTIN_FUNCTIONS:
+            case _ if id in BUILTIN_FUNCTIONS:
                 func = BUILTIN_FUNCTIONS[id]
                 return [
                     *[
                         Instr('movq', [self.select_arg(arg), Reg(id)])
-                        for arg, id in zip(args, CALL_ARG_REGS)
+                        for arg, id in zip(args, PARAM_REGS)
                     ],
                     Callq(func, len(args)),
                 ]
+            case _:
+                return [
+                    *[
+                        Instr('movq', [self.select_arg(arg), Reg(id)])
+                        for arg, id in zip(args, PARAM_REGS)
+                    ],
+                    IndirectCallq(Variable(id), len(args)),
+                ]
+
+    def select_exp(self, e: expr) -> list[instr]:
+        match e:
+            case Constant() | Name() | GlobalValue():
+                return [
+                    Instr('movq', [self.select_arg(e), Reg('rax')])
+                ]
+            case Call(Name(id), args):
+                return self.select_call(id, args)
             case UnaryOp(USub(), operand):
                 return [
                     Instr('movq', [self.select_arg(operand), Reg('rax')]),
@@ -1308,6 +1669,10 @@ class Compiler:
                     Instr('movq', [Immediate(tag), Deref('r11', 0)]),
                     Instr('movq', [Reg('r11'), Reg('rax')]),
                 ]
+            case FunRef(name):
+                return [
+                    Instr('leaq', [Global(name), Reg('rax')])
+                ]
             case _:
                 raise Exception(
                     f"select_exp: unexpected {repr(e)}"
@@ -1329,7 +1694,7 @@ class Compiler:
                 match instrs[-1]:
                     case (
                         Instr(name, [arg, Reg('rax')])
-                    ) if name.startswith('mov'):
+                    ) if name.startswith('mov') or name == 'leaq':
                         instrs[-1] = Instr(name, [arg, Variable(id)])
                     case _:
                         instrs.append(
@@ -1337,7 +1702,7 @@ class Compiler:
                         )
                 return instrs
 
-    def select_stmt(self, s: stmt) -> list[instr]:
+    def select_stmt(self, s: stmt, name: str) -> list[instr]:
         match s:
             case Expr(value):
                 return self.select_exp(value)
@@ -1354,7 +1719,7 @@ class Compiler:
             case Return(value):
                 return [
                     *self.select_exp(Constant(0) if value is None else value),
-                    Jump(label_name('conclusion')),
+                    Jump(label_name(f'{name}_conclusion')),
                 ]
             case Goto(label):
                 return [Jump(label)]
@@ -1372,21 +1737,39 @@ class Compiler:
                     Instr('movq', [Immediate(size), Reg('rsi')]),
                     Callq('collect', 2),
                 ]
+            case TailCall(Name(id), args):
+                instrs = self.select_call(id, args)
+                match instrs[-1]:
+                    case IndirectCallq(func, num_args):
+                        instrs[-1] = TailJump(func, num_args)
+                    case _:
+                        instrs.append(Jump(label_name(f'{name}_conclusion')))
+                return instrs
             case _:
                 raise Exception(
                     f"select_stmt: unexpected {repr(s)}"
                 )
 
-    def select_block(self, ss: list[stmt]) -> list[instr]:
-        return [i for s in ss for i in self.select_stmt(s)]
+    def select_block(self, ss: list[stmt], name: str) -> list[instr]:
+        return [i for s in ss for i in self.select_stmt(s, name)]
 
-    def select_instructions(self, p: CProgram) -> X86Program:
-        p_ = X86Program({
-            l: self.select_block(ss)
-            for l, ss in p.body.items()
-        })
-        p_.var_types = p.var_types
-        return p_
+    def select_function(self, f: CFunctionDef) -> X86FunctionDef:
+        body = {
+            l: self.select_block(ss, f.name)
+            for l, ss in f.body.items()
+        }
+        start = label_name(f'{f.name}_start')
+        body[start] = [
+            Instr('movq', [Reg(id), Variable(arg)])
+            for (arg, _), id in zip(f.args, PARAM_REGS)
+        ] + body[start]
+        return X86FunctionDef(f.name, body, f.var_types)
+
+    def select_instructions(self, p: CProgramDefs) -> X86ProgramDefs:
+        return X86ProgramDefs([
+            self.select_function(f)
+            for f in p.defs if isinstance(f, CFunctionDef)
+        ])
 
     ############################################################################
     # Constant Propagation
@@ -1415,6 +1798,8 @@ class Compiler:
             case 'movzbq':
                 assert isinstance(src[0], ByteReg)
                 return bytereg_to_reg(src[0]),
+            case 'leaq':
+                return ()
             case instr if instr.startswith('set'):
                 return self.cp_arg(Reg('rflags'), const),
             case _:
@@ -1577,7 +1962,7 @@ class Compiler:
         match i:
             case Instr(instr, args):
                 return self.cp_instr_arith(instr, args, const)
-            case Callq():
+            case Callq() | IndirectCallq() | TailJump():
                 for id in CALLER_SAVED_REGS:
                     const[Reg(id)] = None
                 return i
@@ -1601,11 +1986,9 @@ class Compiler:
             if i is not None
         ]
 
-    def constant_propagation(self, p: X86Program) -> X86Program:
-        if isinstance(p.body, list):
-            return X86Program(self.cp_block(p.body, {}))
+    def cp_function(self, f: X86FunctionDef) -> X86FunctionDef:
         g = DirectedAdjList[str]()
-        for l, instrs in p.body.items():
+        for l, instrs in f.body.items():
             g.add_vertex(l)
             for i in instrs:
                 match i:
@@ -1614,12 +1997,11 @@ class Compiler:
         def transfer(
             l: str,
             const: dict[location, Optional[Immediate]],
-            consts: dict[str, dict[location, Optional[Immediate]]]
+            consts: dict[str, dict[location, Optional[Immediate]]],
         ) -> dict[location, Optional[Immediate]]:
-            assert isinstance(p.body, dict)
-            if l not in p.body:
+            if l not in f.body:
                 return const
-            self.cp_block(p.body[l], const)
+            self.cp_block(f.body[l], const)
             consts[l] = const
             return const
 
@@ -1633,12 +2015,17 @@ class Compiler:
                 for k, v in rhs.items()
             }
         )
-        p_ = X86Program({
+        f.body = {
             l: self.cp_block(instrs, consts[l])
-            for l, instrs in p.body.items()
-        })
-        p_.var_types = p.var_types
-        return p_
+            for l, instrs in f.body.items()
+        }
+        return f
+
+    def constant_propagation(self, p: X86ProgramDefs) -> X86ProgramDefs:
+        return X86ProgramDefs([
+            self.cp_function(cast(X86FunctionDef, f))
+            for f in p.defs
+        ])
 
     ############################################################################
     # Liveness Analysis
@@ -1655,8 +2042,12 @@ class Compiler:
                 return {src for src in srcs if isinstance(src, location)}
             case Callq(_, num_args):
                 return {
-                    Reg(id) for id in CALL_ARG_REGS[:num_args]
+                    Reg(id) for id in PARAM_REGS[:num_args]
                 }
+            case IndirectCallq(func, num_args) | TailJump(func, num_args):
+                return {
+                    Reg(id) for id in PARAM_REGS[:num_args]
+                } | ({func} if isinstance(func, location) else set[location]())
             case _:
                 return set()
 
@@ -1669,7 +2060,7 @@ class Compiler:
             case Instr(_, args):
                 dst = args[-1] if len(args) > 0 else None
                 return {dst} if isinstance(dst, location) else set()
-            case Callq(_, _):
+            case Callq(_, _) | IndirectCallq(_, _):
                 return {
                     Reg(id) for id in CALLER_SAVED_REGS
                 }
@@ -1693,12 +2084,10 @@ class Compiler:
         return after, list(zip(instrs, afters))
 
     def uncover_live(
-        self, p: X86Program
+        self, body: dict[str, list[instr]]
     ) -> list[tuple[instr, set[location]]]:
-        if isinstance(p.body, list):
-            return self.uncover_live_block(p.body, set())[1]
         g = DirectedAdjList[str]()
-        for l, instrs in p.body.items():
+        for l, instrs in body.items():
             g.add_vertex(l)
             for i in instrs:
                 match i:
@@ -1709,10 +2098,10 @@ class Compiler:
             after: set[location],
             afters: dict[str, list[tuple[instr, set[location]]]]
         ) -> set[location]:
-            assert isinstance(p.body, dict)
-            if l not in p.body:
+            assert isinstance(body, dict)
+            if l not in body:
                 return after
-            before, afters[l] = self.uncover_live_block(p.body[l], after)
+            before, afters[l] = self.uncover_live_block(body[l], after)
             return before
 
         afters = {}
@@ -1742,7 +2131,7 @@ class Compiler:
                     for d in self.uncover_write(i) for v in after
                     if v != d and v != src
                 }
-            case Callq('collect', _):
+            case Callq('collect', _) | IndirectCallq(_, _):
                 return {
                     (d, v)
                     for d in self.uncover_write(i) for v in after
@@ -1751,7 +2140,7 @@ class Compiler:
                     (Reg(id), v)
                     for id in CALLEE_SAVED_REGS for v in after
                     if isinstance(v, Variable)
-                    if isinstance(var_types[v.id], TupleType)
+                    if isinstance(var_types[v.id], ROOT_TYPES)
                 }
             case _:
                 return {
@@ -1880,7 +2269,7 @@ class Compiler:
         for v, c in color.items():
             if c < N:
                 home[v] = Reg(REG[c])
-            elif isinstance(var_types[v.id], TupleType):
+            elif isinstance(var_types[v.id], ROOT_TYPES):
                 if c not in root:
                     root[c] = len(root) * 8 + 8
                 home[v] = Deref('r15', -root[c])
@@ -1902,22 +2291,29 @@ class Compiler:
     def assign_homes_instr(
         self, i: instr, home: dict[Variable, x86_ast.arg]
     ) -> instr:
-        return Instr(i.instr, [
-            self.assign_homes_arg(a, home) for a in i.args
-        ]) if isinstance(i, Instr) else i
+        match i:
+            case Instr(instr, args):
+                return Instr(instr, [
+                    self.assign_homes_arg(a, home) for a in args
+                ])
+            case IndirectCallq(func, num_args):
+                return IndirectCallq(
+                    self.assign_homes_arg(func, home), num_args
+                )
+            case TailJump(func, arity):
+                return TailJump(
+                    self.assign_homes_arg(func, home), arity
+                )
+            case _:
+                return i
 
     def assign_homes_block(
         self, instrs: list[instr], home: dict[Variable, x86_ast.arg]
     ) -> list[instr]:
         return [self.assign_homes_instr(i, home) for i in instrs]
 
-    def assign_homes(self, p: X86Program) -> X86Program:
-        if FLAGS['constant_propagation']:
-            p = self.constant_propagation(p)
-            print("## constant_propagation\n", file=sys.stderr)
-            print(p, file=sys.stderr)
-            print("## assign_homes\n", file=sys.stderr)
-        home = self.allocate_registers(self.uncover_live(p), p.var_types)
+    def assign_homes_function(self, f: X86FunctionDef) -> X86FunctionDef:
+        home = self.allocate_registers(self.uncover_live(f.body), f.var_types)
         used_callee = set[Reg]()
         stack_space = 0
         root_space = 0
@@ -1929,16 +2325,25 @@ class Compiler:
                     stack_space = max(stack_space, -offset - 32)
                 case Deref('r15', offset):
                     root_space = max(root_space, -offset)
-        p_ = X86Program(dict([
-            (l, self.assign_homes_block(instrs, home))
-            for l, instrs in p.body.items()
-        ])) if isinstance(p.body, dict) else X86Program(
-            self.assign_homes_block(p.body, home)
-        )
-        p_.used_callee = list(used_callee)
-        p_.stack_space = stack_space
-        p_.root_space = root_space
-        return p_
+        f.body = {
+            l: self.assign_homes_block(instrs, home)
+            for l, instrs in f.body.items()
+        }
+        f.used_callee = list(used_callee)
+        f.stack_space = stack_space
+        f.root_space = root_space
+        return f
+
+    def assign_homes(self, p: X86ProgramDefs) -> X86ProgramDefs:
+        if FLAGS['constant_propagation']:
+            p = self.constant_propagation(p)
+            print("## constant_propagation\n", file=sys.stderr)
+            print(p, file=sys.stderr)
+            print("## assign_homes\n", file=sys.stderr)
+        return X86ProgramDefs([
+            self.assign_homes_function(f)
+            for f in p.defs if isinstance(f, X86FunctionDef)
+        ])
 
     ############################################################################
     # Patch Instructions
@@ -1960,6 +2365,11 @@ class Compiler:
                     Instr('movzbq', [src, Reg('rax')]),
                     Instr('movq', [Reg('rax'), Deref(reg_dst, offset_dst)]),
                 ]
+            case Instr('leaq', [src, Deref(reg_dst, offset_dst)]):
+                return [
+                    Instr('leaq', [src, Reg('rax')]),
+                    Instr('movq', [Reg('rax'), Deref(reg_dst, offset_dst)]),
+                ]
             case Instr('cmpq', [src, Immediate(value)]):
                 return [
                     Instr('movq', [Immediate(value), Reg('rax')]),
@@ -1973,20 +2383,26 @@ class Compiler:
                     Instr('movq', [Deref(reg_src, offset_src), Reg('rax')]),
                     Instr(instr, [Reg('rax'), Deref(reg_dst, offset_dst)]),
                 ]
+            case TailJump(func, arity) if func != Reg('rax'):
+                return [
+                    Instr('movq', [func, Reg('rax')]),
+                    TailJump(Reg('rax'), arity),
+                ]
             case _:
                 return [i]
 
-    def patch_instructions(self, p: X86Program) -> X86Program:
-        p_ = X86Program(dict([
-            (l, [i for i in instrs for i in self.patch_instr(i)])
-            for l, instrs in p.body.items()
-        ])) if isinstance(p.body, dict) else X86Program([
-            i for i in p.body for i in self.patch_instr(i)
+    def patch_function(self, f: X86FunctionDef) -> X86FunctionDef:
+        f.body = {
+            l: [i for i in instrs for i in self.patch_instr(i)]
+            for l, instrs in f.body.items()
+        }
+        return f
+
+    def patch_instructions(self, p: X86ProgramDefs) -> X86ProgramDefs:
+        return X86ProgramDefs([
+            self.patch_function(f)
+            for f in p.defs if isinstance(f, X86FunctionDef)
         ])
-        p_.used_callee = p.used_callee
-        p_.stack_space = p.stack_space
-        p_.root_space = p.root_space
-        return p_
 
     ############################################################################
     # Remove Jumps
@@ -2016,40 +2432,75 @@ class Compiler:
     # Prelude & Conclusion
     ############################################################################
 
-    def prelude_and_conclusion(self, p: X86Program) -> X86Program:
+    def prelude_and_conclusion_function(
+        self, f: X86FunctionDef
+    ) -> X86FunctionDef:
         offset = (
-            p.stack_space + p.stack_space % 16
-            if p.stack_space != 0 else
-            len(p.used_callee) % 2 * 8
+            f.stack_space + f.stack_space % 16
+            if f.stack_space != 0 else
+            len(f.used_callee) % 2 * 8
         )
-        if isinstance(p.body, list):
-            p.body = {label_name('start'): p.body}
-        p.body[label_name('main')] = [
+        prelude_stack = [
             Instr('pushq', [Reg('rbp')]),
             Instr('movq', [Reg('rsp'), Reg('rbp')]),
-            *[Instr('pushq', [a]) for a in p.used_callee],
+            *[Instr('pushq', [a]) for a in f.used_callee],
             Instr('subq', [Immediate(offset), Reg('rsp')]),
-            Instr('movq', [Immediate(65536), Reg('rdi')]),
-            Instr('movq', [Immediate(16), Reg('rsi')]),
-            Callq('initialize', 2),
-            Instr('movq', [Global('rootstack_begin'), Reg('r15')]),
-            *[
-                Instr('movq', [Immediate(0), Deref('r15', 8 * i)])
-                for i in range(p.root_space // 8)
-            ],
-            Instr('addq', [Immediate(p.root_space), Reg('r15')]),
-            Jump(label_name('start')),
         ]
-        p.body[label_name('conclusion')] = [
-            Instr('subq', [Immediate(p.root_space), Reg('r15')]),
+        prelude_root = [
+            *[
+                Instr('movq', [Immediate(0), Deref('r15', i)])
+                for i in range(0, f.root_space, 8)
+            ],
+            Instr('addq', [Immediate(f.root_space), Reg('r15')])
+        ]
+        conclusion = [
+            Instr('subq', [Immediate(f.root_space), Reg('r15')]),
             Instr('addq', [Immediate(offset), Reg('rsp')]),
-            *[Instr('popq', [a]) for a in reversed(p.used_callee)],
-            Instr('popq', [Reg('rbp')]),
+            *[
+                Instr('popq', [a])
+                for a in reversed([Reg('rbp')] + f.used_callee)
+            ],
+        ]
+        for l, instrs in f.body.items():
+            match instrs[-1]:
+                case TailJump(Reg('rax')):
+                    f.body[l] = [
+                        *instrs[:-1],
+                        *conclusion,
+                        IndirectJump(Reg('rax')),
+                    ]
+        if f.name == 'main':
+            f.body[label_name('main')] = [
+                *prelude_stack,
+                Instr('movq', [Immediate(65536), Reg('rdi')]),
+                Instr('movq', [Immediate(65536), Reg('rsi')]),
+                Callq('initialize', 2),
+                Instr('movq', [Global('rootstack_begin'), Reg('r15')]),
+                *prelude_root,
+                Jump(label_name('main_start')),
+            ]
+        else:
+            f.body[label_name(f.name)] = [
+                *prelude_stack,
+                *prelude_root,
+                Jump(label_name(f'{f.name}_start')),
+            ]
+        f.body[label_name(f'{f.name}_conclusion')] = [
+            *conclusion,
             Instr('retq', []),
         ]
+        return f
+
+    def prelude_and_conclusion(self, p: X86ProgramDefs) -> X86Program:
+        p_ = X86Program(dict(
+            item
+            for f in p.defs if isinstance(f, X86FunctionDef)
+            for item in self.prelude_and_conclusion_function(f).body.items()
+        ))
         if FLAGS['remove_jumps']:
             print("## prelude_and_conclusion\n", file=sys.stderr)
-            print(p, file=sys.stderr)
-            p = self.remove_jumps(p)
+            print(p_, file=sys.stderr)
+            p_ = self.remove_jumps(p_)
             print("## remove_jumps\n", file=sys.stderr)
-        return p
+            print(p_, file=sys.stderr)
+        return p_
