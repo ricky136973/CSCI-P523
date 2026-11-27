@@ -1,11 +1,61 @@
-import ast
-import os
+import inspect
 import sys
-from ast import *
+from ast import (
+    AST,
+    Add,
+    And,
+    AnnAssign,
+    Assign,
+    Attribute,
+    BinOp,
+    BoolOp,
+    Call,
+    Compare,
+    Constant,
+    Eq,
+    Expr,
+    Expression,
+    FunctionDef,
+    Gt,
+    GtE,
+    If,
+    IfExp,
+    Is,
+    IsNot,
+    Lambda,
+    List,
+    Load,
+    Lt,
+    LtE,
+    Module,
+    Mult,
+    Name,
+    NodeTransformer,
+    NodeVisitor,
+    Not,
+    NotEq,
+    Or,
+    Return,
+    Store,
+    Sub,
+    Subscript,
+    Tuple,
+    UnaryOp,
+    USub,
+    While,
+    boolop,
+    cmpop,
+    expr,
+    fix_missing_locations,
+    operator,
+    parse,
+    stmt,
+)
 from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
+    ClassVar,
     Generic,
     Optional,
     Protocol,
@@ -14,16 +64,20 @@ from typing import (
     runtime_checkable,
 )
 
+import utils
 import x86_ast
 from dataflow_analysis import analyze_dataflow
 from graph import topological_sort
 from utils import (
     Allocate,
     AllocateArray,
-    Begin,
+    AllocateClosure,
     BoolType,
+    Bottom,
+    Closure,
     Collect,
     CProgramDefs,
+    FunctionType,
     FunRef,
     GlobalValue,
     Goto,
@@ -32,7 +86,10 @@ from utils import (
     TailCall,
     TupleType,
     Type,
+    UncheckedCast,
+    Uninitialized,
     VoidType,
+    builtin_functions,
     generate_name,
 )
 from x86_ast import *
@@ -45,6 +102,10 @@ FLAGS = {
 
 Binding = tuple[Name, expr]
 Temporaries = list[Binding]
+
+
+class Begin(utils.Begin):
+    _fields: ClassVar[tuple[str, ...]] = ('body', 'result')
 
 
 class CFunctionDef(FunctionDef):
@@ -69,9 +130,9 @@ class CFunctionDef(FunctionDef):
 
 class X86FunctionDef(CFunctionDef):
     body: dict[str, list[instr]]  # type: ignore
-    used_callee: list[Reg] = []
-    stack_space: int = 0
-    root_space: int = 0
+    used_callee: list[Reg]
+    stack_space: int
+    root_space: int
 
     def __init__(
         self,
@@ -82,6 +143,9 @@ class X86FunctionDef(CFunctionDef):
         super().__init__(
             name, [], cast(Any, body), IntType(), var_types
         )
+        self.used_callee = []
+        self.stack_space = 0
+        self.root_space = 0
 
 
 K = TypeVar('K')
@@ -125,6 +189,10 @@ ROOT_TYPES = (
     TupleType, ListType
 )
 
+UNBOXED_TYPES = (
+    Bottom, IntType, BoolType, VoidType
+)
+
 
 @dataclass
 class Promise(Generic[T]):
@@ -161,964 +229,933 @@ def typeof(e: expr) -> Type:
     return e.has_type
 
 
+class Quote(NodeTransformer):
+
+    def __init__(self, globals_: dict[str, Any], locals_: dict[str, Any]):
+        self._globals = globals_
+        self._locals = locals_
+
+    def visit_Expr(self, node: Expr) -> AST:
+        match node.value:
+            case Call(Name('__collect__'), [Constant(int(size))]):
+                return Collect(size)
+            case _:
+                return self.generic_visit(node)
+
+    def visit_Subscript(self, node: Subscript) -> AST:
+        match node:
+            case Subscript(Name('__unquote__'), slice):
+                return eval(
+                    compile(Expression(slice), '<string>', 'eval'),
+                    self._globals,
+                    self._locals,
+                )
+            case _:
+                return self.generic_visit(node)
+
+    def visit_Attribute(self, node: Attribute) -> AST:
+        match node:
+            case Attribute(Name('__global__'), attr, Load()):
+                return GlobalValue(attr)
+            case _:
+                return self.generic_visit(node)
+
+
+def quote(source: str) -> Module:
+    back = inspect.currentframe().f_back  # type: ignore
+    assert back is not None
+    globals_ = back.f_globals
+    locals_ = back.f_locals
+    return Quote(globals_, locals_).visit(parse(source))
+
+
 class Compiler:
 
     ############################################################################
     # Partial Eval
     ############################################################################
 
-    def pe_neg(self, operand: expr) -> expr:
-        match operand:
-            case Constant(int(value)):
-                return Constant(-value)
-            case UnaryOp(USub(), e):
-                return e
-            case BinOp(Constant(int(value)), Add(), e):
-                return BinOp(Constant(-value), Add(), self.pe_neg(e))
-            case IfExp(test, body, orelse):
-                return IfExp(test, self.pe_neg(body), self.pe_neg(orelse))
-            case _:
-                return UnaryOp(USub(), operand)
+    class PartialEval(NodeTransformer):
 
-    def pe_add(self, left: expr, right: expr) -> expr:
-        match left, right:
-            case Constant(int(value_left)), Constant(int(value_right)):
-                return Constant(value_left + value_right)
-            case (Constant(0), e) | (e, Constant(0)):
-                return e
-            case (
-                Constant(int(value_left)),
-                BinOp(Constant(int(value_right)), Add(), e),
-            ) | (
-                BinOp(Constant(int(value_left)), Add(), e),
-                Constant(int(value_right)),
-            ):
-                value = value_left + value_right
-                return BinOp(Constant(value), Add(), e) if value != 0 else e
-            case e, Constant(int(value)):
-                return BinOp(Constant(value), Add(), e)
-            case (
-                BinOp(Constant(int(value_left)), Add(), e_left),
-                BinOp(Constant(int(value_right)), Add(), e_right),
-            ):
-                return BinOp(
-                    Constant(value_left + value_right),
-                    Add(),
-                    BinOp(e_left, Add(), e_right),
-                )
-            case _:
-                return BinOp(left, Add(), right)
+        def pe_neg(self, operand: expr) -> expr:
+            match operand:
+                case Constant(int(value)):
+                    return Constant(-value)
+                case UnaryOp(USub(), e):
+                    return e
+                case BinOp(Constant(int(value)), Add(), e):
+                    return BinOp(Constant(-value), Add(), self.pe_neg(e))
+                case IfExp(test, body, orelse):
+                    return IfExp(test, self.pe_neg(body), self.pe_neg(orelse))
+                case _:
+                    return UnaryOp(USub(), operand)
 
-    def pe_sub(self, left: expr, right: expr) -> expr:
-        return self.pe_add(left, self.pe_neg(right))
+        def pe_add(self, left: expr, right: expr) -> expr:
+            match left, right:
+                case Constant(int(value_left)), Constant(int(value_right)):
+                    return Constant(value_left + value_right)
+                case (Constant(0), e) | (e, Constant(0)):
+                    return e
+                case (
+                    Constant(int(value_left)),
+                    BinOp(Constant(int(value_right)), Add(), e),
+                ) | (
+                    BinOp(Constant(int(value_left)), Add(), e),
+                    Constant(int(value_right)),
+                ):
+                    value = value_left + value_right
+                    return BinOp(Constant(value), Add(), e) if value != 0 else e
+                case e, Constant(int(value)):
+                    return BinOp(Constant(value), Add(), e)
+                case (
+                    BinOp(Constant(int(value_left)), Add(), e_left),
+                    BinOp(Constant(int(value_right)), Add(), e_right),
+                ):
+                    return BinOp(
+                        Constant(value_left + value_right),
+                        Add(),
+                        BinOp(e_left, Add(), e_right),
+                    )
+                case _:
+                    return BinOp(left, Add(), right)
 
-    def pe_mul(self, left: expr, right: expr) -> expr:
-        match left, right:
-            case Constant(int(value_left)), Constant(int(value_right)):
-                return Constant(value_left * value_right)
-            case (Constant(-1), e) | (e, Constant(-1)):
-                return self.pe_neg(e)
-            case (Constant(1), e) | (e, Constant(1)):
-                return e
-            case (Constant(0), _) | (_, Constant(0)):
-                return Constant(0)
-            case _:
-                return BinOp(left, Mult(), right)
+        def pe_sub(self, left: expr, right: expr) -> expr:
+            return self.pe_add(left, self.pe_neg(right))
 
-    def pe_not_boolop(self, op: boolop) -> boolop:
-        match op:
-            case And():
-                return Or()
-            case Or():
-                return And()
-            case _:
-                raise Exception(
-                    f"pe_not_boolop: unexpected {repr(op)}"
-                )
+        def pe_mul(self, left: expr, right: expr) -> expr:
+            match left, right:
+                case Constant(int(value_left)), Constant(int(value_right)):
+                    return Constant(value_left * value_right)
+                case (Constant(-1), e) | (e, Constant(-1)):
+                    return self.pe_neg(e)
+                case (Constant(1), e) | (e, Constant(1)):
+                    return e
+                case (Constant(0), _) | (_, Constant(0)):
+                    return Constant(0)
+                case _:
+                    return BinOp(left, Mult(), right)
 
-    def pe_not_cmp(self, op: cmpop) -> cmpop:
-        match op:
-            case Eq():
-                return NotEq()
-            case NotEq():
-                return Eq()
-            case Lt():
-                return GtE()
-            case LtE():
-                return Gt()
-            case Gt():
-                return LtE()
-            case GtE():
-                return Lt()
-            case Is():
-                return IsNot()
-            case IsNot():
-                return Is()
-            case _:
-                raise Exception(
-                    f"pe_not_cmp: unexpected {repr(op)}"
-                )
+        def pe_not_boolop(self, op: boolop) -> boolop:
+            match op:
+                case And():
+                    return Or()
+                case Or():
+                    return And()
+                case _:
+                    raise ValueError(
+                        f"pe_not_boolop: unexpected {repr(op)}"
+                    )
 
-    def pe_not(self, operand: expr) -> expr:
-        match operand:
-            case Constant(bool(value)):
-                return Constant(not value)
-            case UnaryOp(Not(), operand):
-                return operand
-            case BoolOp(op, values):
-                return BoolOp(
-                    self.pe_not_boolop(op),
-                    [self.pe_not(value) for value in values],
-                )
-            case Compare(left, [op], [right]):
-                return Compare(left, [self.pe_not_cmp(op)], [right])
-            case IfExp(test, body, orelse):
-                return IfExp(test, self.pe_not(body), self.pe_not(orelse))
-            case _:
-                return UnaryOp(Not(), operand)
+        def pe_not_cmp(self, op: cmpop) -> cmpop:
+            match op:
+                case Eq():
+                    return NotEq()
+                case NotEq():
+                    return Eq()
+                case Lt():
+                    return GtE()
+                case LtE():
+                    return Gt()
+                case Gt():
+                    return LtE()
+                case GtE():
+                    return Lt()
+                case Is():
+                    return IsNot()
+                case IsNot():
+                    return Is()
+                case _:
+                    raise ValueError(
+                        f"pe_not_cmp: unexpected {repr(op)}"
+                    )
 
-    def pe_unaryop(self, op: unaryop, operand: expr) -> expr:
-        match op:
-            case USub():
-                return self.pe_neg(operand)
-            case Not():
-                return self.pe_not(operand)
-            case _:
-                return UnaryOp(op, operand)
+        def pe_not(self, operand: expr) -> expr:
+            match operand:
+                case Constant(bool(value)):
+                    return Constant(not value)
+                case UnaryOp(Not(), operand):
+                    return operand
+                case BoolOp(op, values):
+                    return BoolOp(
+                        self.pe_not_boolop(op),
+                        [self.pe_not(value) for value in values],
+                    )
+                case Compare(left, [op], [right]):
+                    return Compare(left, [self.pe_not_cmp(op)], [right])
+                case IfExp(test, body, orelse):
+                    return IfExp(test, self.pe_not(body), self.pe_not(orelse))
+                case _:
+                    return UnaryOp(Not(), operand)
 
-    def pe_binop(self, op: operator, left: expr, right: expr) -> expr:
-        match op:
-            case Add():
-                return self.pe_add(left, right)
-            case Sub():
-                return self.pe_sub(left, right)
-            case Mult():
-                return self.pe_mul(left, right)
-            case _:
-                return BinOp(left, op, right)
+        def visit_UnaryOp(self, node: UnaryOp) -> AST:
+            match node.op:
+                case USub():
+                    return self.pe_neg(self.visit(node.operand))
+                case Not():
+                    return self.pe_not(self.visit(node.operand))
+                case _:
+                    return self.generic_visit(node)
 
-    def pe_and(self, left: expr, right: expr) -> expr:
-        match left, right:
-            case (Constant(False), _) | (BinOp(And(), [_, Constant(False)]), _):
-                return left
-            case (Constant(True), e) | (e, Constant(True)):
-                return e
-            case _:
-                return BoolOp(And(), [left, right])
+        def visit_BinOp(self, node: BinOp) -> AST:
+            match node.op:
+                case Add():
+                    return self.pe_add(
+                        self.visit(node.left), self.visit(node.right)
+                    )
+                case Sub():
+                    return self.pe_sub(
+                        self.visit(node.left), self.visit(node.right)
+                    )
+                case Mult():
+                    return self.pe_mul(
+                        self.visit(node.left), self.visit(node.right)
+                    )
+                case _:
+                    return self.generic_visit(node)
 
-    def pe_or(self, left: expr, right: expr) -> expr:
-        match left, right:
-            case (Constant(True), _) | (BinOp(Or(), [_, Constant(True)]), _):
-                return left
-            case (Constant(False), e) | (e, Constant(False)):
-                return e
-            case _:
-                return BoolOp(Or(), [left, right])
+        def pe_and(self, left: expr, right: expr) -> expr:
+            match left, right:
+                case (
+                    Constant(False), _
+                ) | (
+                    BinOp(And(), [_, Constant(False)]), _
+                ):
+                    return left
+                case (Constant(True), e) | (e, Constant(True)):
+                    return e
+                case _:
+                    return BoolOp(And(), [left, right])
 
-    def pe_boolop(self, op: boolop, left: expr, right: expr) -> expr:
-        match op:
-            case And():
-                return self.pe_and(left, right)
-            case Or():
-                return self.pe_or(left, right)
-            case _:
-                return BoolOp(op, [left, right])
+        def pe_or(self, left: expr, right: expr) -> expr:
+            match left, right:
+                case (
+                    Constant(True), _
+                ) | (
+                    BinOp(Or(), [_, Constant(True)]), _
+                ):
+                    return left
+                case (Constant(False), e) | (e, Constant(False)):
+                    return e
+                case _:
+                    return BoolOp(Or(), [left, right])
 
-    def pe_cmp_const(self, left: int, op: cmpop, right: int) -> bool:
-        match op:
-            case Eq():
-                return left == right
-            case NotEq():
-                return left != right
-            case Lt():
-                return left < right
-            case LtE():
-                return left <= right
-            case Gt():
-                return left > right
-            case GtE():
-                return left >= right
-            case _:
-                raise Exception(
-                    f"pe_cmp_const: unexpected {repr(op)}"
-                )
+        def pe_boolop(self, op: boolop, left: expr, right: expr) -> expr:
+            match op:
+                case And():
+                    return self.pe_and(left, right)
+                case Or():
+                    return self.pe_or(left, right)
+                case _:
+                    return BoolOp(op, [left, right])
 
-    def pe_cmp(self, left: expr, op: cmpop, right: expr) -> expr:
-        match left, right:
-            case Constant(int(value_left)), Constant(int(value_right)):
-                return Constant(
-                    self.pe_cmp_const(value_left, op, value_right)
-                )
-            case _:
-                return Compare(left, [op], [right])
+        def visit_BoolOp(self, node: BoolOp) -> AST:
+            left = self.visit(node.values[0])
+            for right in node.values[1:]:
+                left = self.pe_boolop(node.op, left, self.visit(right))
+            return left
 
-    def pe_ifexp(self, test: expr, body: expr, orelse: expr) -> expr:
-        match test:
-            case Constant(bool(value)):
-                return body if value else orelse
-            case UnaryOp(Not(), operand):
-                return IfExp(operand, orelse, body)
-            case _:
-                return IfExp(test, body, orelse)
+        def pe_cmp_const(self, left: int, op: cmpop, right: int) -> bool:
+            match op:
+                case Eq():
+                    return left == right
+                case NotEq():
+                    return left != right
+                case Lt():
+                    return left < right
+                case LtE():
+                    return left <= right
+                case Gt():
+                    return left > right
+                case GtE():
+                    return left >= right
+                case _:
+                    raise ValueError(
+                        f"pe_cmp_const: unexpected {repr(op)}"
+                    )
 
-    def pe_exp(self, e: expr) -> expr:
-        match e:
-            case Constant() | Name():
-                return e
-            case Call(func, args):
-                return Call(
-                    self.pe_exp(func), [self.pe_exp(arg) for arg in args]
-                )
-            case UnaryOp(op, operand):
-                return self.pe_unaryop(op, self.pe_exp(operand))
-            case BinOp(left, op, right):
-                return self.pe_binop(op, self.pe_exp(left), self.pe_exp(right))
-            case BoolOp(op, values):
-                left = self.pe_exp(values[0])
-                for right in values[1:]:
-                    left = self.pe_boolop(op, left, self.pe_exp(right))
-                return left
-            case Compare(left, [op], [right]):
-                return self.pe_cmp(
-                    self.pe_sub(self.pe_exp(left), self.pe_exp(right)),
-                    op,
-                    Constant(0),
-                )
-            case Compare(left, ops, comparators):
-                return Compare(self.pe_exp(left), ops, [
-                    self.pe_exp(comparator) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return self.pe_ifexp(
-                    self.pe_exp(test),
-                    self.pe_exp(body),
-                    self.pe_exp(orelse),
-                )
-            case Tuple(elts, ctx):
-                return Tuple([self.pe_exp(elt) for elt in elts], ctx)
-            case List(elts, ctx):
-                return List([self.pe_exp(elt) for elt in elts], ctx)
-            case Subscript(value, slice, ctx):
-                return Subscript(
-                    self.pe_exp(value), self.pe_exp(slice), ctx
-                )
-            case _:
-                raise Exception(
-                    f"pe_exp: unexpected {repr(e)}"
-                )
+        def pe_cmp(self, left: expr, op: cmpop, right: expr) -> expr:
+            match left, right:
+                case Constant(int(value_left)), Constant(int(value_right)):
+                    return Constant(
+                        self.pe_cmp_const(value_left, op, value_right)
+                    )
+                case _:
+                    return Compare(left, [op], [right])
 
-    def pe_stmt(self, s: stmt) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.pe_exp(value))
-            case Assign(targets, value):
-                return Assign(targets, self.pe_exp(value))
-            case If(test, body, orelse):
-                return If(
-                    self.pe_exp(test),
-                    [self.pe_stmt(s) for s in body],
-                    [self.pe_stmt(s) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.pe_exp(test),
-                    [self.pe_stmt(s) for s in body],
-                    [self.pe_stmt(s) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.pe_exp(value))
-            case FunctionDef(name, args, body, decorator_list, returns):
-                return FunctionDef(
-                    name,
-                    args,
-                    [self.pe_stmt(s) for s in body],
-                    decorator_list,
-                    returns,
-                )
-            case _:
-                raise Exception(
-                    f"pe_stmt: unexpected {repr(s)}"
-                )
+        def visit_Compare(self, node: Compare) -> AST:
+            match node.left, node.ops, node.comparators:
+                case left, [op], [right]:
+                    return self.pe_cmp(self.visit(left), op, self.visit(right))
+                case _:
+                    return self.generic_visit(node)
+
+        def visit_IfExp(self, node: IfExp) -> AST:
+            match self.visit(node.test):
+                case Constant(bool(value)):
+                    return (
+                        self.visit(node.body)
+                        if value else
+                        self.visit(node.orelse)
+                    )
+                case _:
+                    return self.generic_visit(node)
 
     if FLAGS['partial_eval']:
         def partial_eval(self, p: Module) -> Module:
-            return Module([
-                self.pe_stmt(s) for s in p.body
-            ])
+            return fix_missing_locations(self.PartialEval().visit(p))
 
     ############################################################################
     # Shrink
     ############################################################################
 
-    def shrink_boolop(self, op: boolop, left: expr, right: expr) -> expr:
-        match op:
-            case And():
-                return IfExp(left, right, Constant(False))
-            case Or():
-                return IfExp(left, Constant(True), right)
-            case _:
-                raise Exception(
-                    f"shrink_boolop: unexpected {repr(op)}"
-                )
+    class Shrink(NodeTransformer):
 
-    def shrink_exp(self, e: expr) -> expr:
-        match e:
-            case Constant() | Name():
-                return e
-            case Call(func, args):
-                return Call(
-                    self.shrink_exp(func),
-                    [self.shrink_exp(arg) for arg in args],
-                )
-            case UnaryOp(op, operand):
-                return UnaryOp(op, self.shrink_exp(operand))
-            case BinOp(left, op, right):
-                return BinOp(self.shrink_exp(left), op, self.shrink_exp(right))
-            case BoolOp(op, values):
-                left = self.shrink_exp(values[0])
-                for right in values[1:]:
-                    left = self.shrink_boolop(op, left, self.shrink_exp(right))
-                return left
-            case Compare(left, ops, comparators):
-                return Compare(self.shrink_exp(left), ops, [
-                    self.shrink_exp(comparator) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return IfExp(
-                    self.shrink_exp(test),
-                    self.shrink_exp(body),
-                    self.shrink_exp(orelse),
-                )
-            case Tuple(elts, ctx):
-                return Tuple([self.shrink_exp(elt) for elt in elts], ctx)
-            case List(elts, ctx):
-                return List([self.shrink_exp(elt) for elt in elts], ctx)
-            case Subscript(value, slice, ctx):
-                return Subscript(
-                    self.shrink_exp(value), self.shrink_exp(slice), ctx
-                )
-            case _:
-                raise Exception(
-                    f"shrink_exp: unexpected {repr(e)}"
-                )
+        def shrink_boolop(self, op: boolop, left: expr, right: expr) -> expr:
+            match op:
+                case And():
+                    return IfExp(left, right, Constant(False))
+                case Or():
+                    return IfExp(left, Constant(True), right)
+                case _:
+                    raise ValueError(
+                        f"shrink_boolop: unexpected {repr(op)}"
+                    )
 
-    def shrink_stmt(self, s: stmt) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.shrink_exp(value))
-            case Assign(targets, value):
-                return Assign(
-                    [self.shrink_exp(target) for target in targets],
-                    self.shrink_exp(value),
-                )
-            case If(test, body, orelse):
-                return If(
-                    self.shrink_exp(test),
-                    [self.shrink_stmt(s) for s in body],
-                    [self.shrink_stmt(s) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.shrink_exp(test),
-                    [self.shrink_stmt(s) for s in body],
-                    [self.shrink_stmt(s) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.shrink_exp(value))
-            case _:
-                raise Exception(
-                    f"shrink_stmt: unexpected {repr(s)}"
-                )
+        def visit_BoolOp(self, node: BoolOp) -> AST:
+            left = self.visit(node.values[0])
+            for right in node.values[1:]:
+                left = self.shrink_boolop(node.op, left, self.visit(right))
+            return left
+
+        def visit_Module(self, node: Module) -> AST:
+            body = [self.visit(s) for s in node.body]
+            defs = [f for f in body if isinstance(f, FunctionDef)]
+            main = FunctionDef(
+                'main',
+                cast(Any, []),
+                [
+                    *[s for s in body if not isinstance(s, FunctionDef)],
+                    Return(Constant(0))
+                ],
+                [],
+                IntType(),
+            )
+            return Module([*defs, main])
 
     def shrink(self, p: Module) -> Module:
-        defs: list[stmt] = [
-            FunctionDef(
-                f.name,
-                f.args,
-                [self.shrink_stmt(stmt) for stmt in f.body],
-                f.decorator_list,
-                f.returns,
+        return fix_missing_locations(self.Shrink().visit(p))
+
+    ############################################################################
+    # Uniquify
+    ############################################################################
+
+    class Uniquify(NodeTransformer):
+
+        def __init__(self):
+            self.env: dict[str, str] = {}
+            self.funcs: set[str] = builtin_functions.copy()
+
+        def visit_Name(self, node: Name) -> AST:
+            if node.id in self.funcs:
+                return node
+            if node.id not in self.env:
+                self.env[node.id] = generate_name(node.id)
+            return Name(self.env[node.id])
+
+        def visit_Lambda(self, node: Lambda) -> AST:
+            env = self.env.copy()
+            args = cast(list[str], node.args)
+            self.env.update({arg: generate_name(arg) for arg in args})
+            args = [self.env[arg] for arg in args]
+            body = self.visit(node.body)
+            self.env = env
+            return Lambda(cast(Any, args), body)
+
+        def visit_FunctionDef(self, node: FunctionDef) -> AST:
+            env = self.env.copy()
+            args = cast(list[tuple[str, Type]], node.args)
+            self.env.update({
+                arg: generate_name(arg)
+                for arg, _ in cast(list[tuple[str, Type]], node.args)
+            })
+            args = [(self.env[arg], ty) for arg, ty in args]
+            body = [self.visit(s) for s in node.body]
+            self.env = env
+            return FunctionDef(
+                node.name,
+                cast(Any, args),
+                body,
+                node.decorator_list,
+                node.returns,
             )
-            for f in p.body if isinstance(f, FunctionDef)
-        ]
-        body = [
-            self.shrink_stmt(s)
-            for s in p.body if not isinstance(s, FunctionDef)
-        ] + [Return(Constant(0))]
-        return Module([
-            *defs,
-            FunctionDef('main', cast(Any, []), body, [], IntType()),
-        ])
+
+        def visit_Module(self, node: Module) -> AST:
+            self.funcs |= {
+                f.name for f in node.body if isinstance(f, FunctionDef)
+            }
+            return self.generic_visit(node)
+
+    def uniquify(self, p: Module) -> Module:
+        return fix_missing_locations(self.Uniquify().visit(p))
 
     ############################################################################
     # Reveal Functions
     ############################################################################
 
-    def get_env(self, p: Module) -> dict[str, FunctionDef]:
-        return {
-            f.name: f for f in p.body if isinstance(f, FunctionDef)
-        }
+    class RevealFunctions(NodeTransformer):
 
-    def rf_exp(self, e: expr, env: dict[str, FunctionDef]) -> expr:
-        match e:
-            case Name(id) if id in env:
-                f = env[id]
+        def __init__(self):
+            self.env: dict[str, FunctionDef] = {}
+
+        def visit_Name(self, node: Name) -> AST:
+            if node.id in self.env:
+                f = self.env[node.id]
                 return FunRef(f.name, len(cast(Any, f.args)))
-            case Constant() | Name():
-                return e
-            case Call(func, args):
-                return Call(
-                    self.rf_exp(func, env),
-                    [self.rf_exp(arg, env) for arg in args],
-                )
-            case UnaryOp(op, operand):
-                return UnaryOp(op, self.rf_exp(operand, env))
-            case BinOp(left, op, right):
-                return BinOp(
-                    self.rf_exp(left, env), op, self.rf_exp(right, env)
-                )
-            case BoolOp(op, values):
-                return BoolOp(
-                    op, [self.rf_exp(value, env) for value in values]
-                )
-            case Compare(left, ops, comparators):
-                return Compare(self.rf_exp(left, env), ops, [
-                    self.rf_exp(comparator, env) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return IfExp(
-                    self.rf_exp(test, env),
-                    self.rf_exp(body, env),
-                    self.rf_exp(orelse, env),
-                )
-            case Tuple(elts, ctx):
-                return Tuple([self.rf_exp(elt, env) for elt in elts], ctx)
-            case List(elts, ctx):
-                return List([self.rf_exp(elt, env) for elt in elts], ctx)
-            case Subscript(value, slice, ctx):
-                return Subscript(
-                    self.rf_exp(value, env), self.rf_exp(
-                        slice, env), ctx
-                )
-            case _:
-                raise Exception(
-                    f"rf_exp: unexpected {repr(e)}"
-                )
+            else:
+                return node
 
-    def rf_stmt(self, s: stmt, env: dict[str, FunctionDef]) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.rf_exp(value, env))
-            case Assign(targets, value):
-                return Assign(
-                    [self.rf_exp(target, env) for target in targets],
-                    self.rf_exp(value, env),
-                )
-            case If(test, body, orelse):
-                return If(
-                    self.rf_exp(test, env),
-                    [self.rf_stmt(s, env) for s in body],
-                    [self.rf_stmt(s, env) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.rf_exp(test, env),
-                    [self.rf_stmt(s, env) for s in body],
-                    [self.rf_stmt(s, env) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.rf_exp(value, env))
-            case FunctionDef(name, args, body, decorator_list, returns):
-                return FunctionDef(
-                    name,
-                    args,
-                    [self.rf_stmt(s, env) for s in body],
-                    decorator_list,
-                    returns,
-                )
-            case _:
-                raise Exception(
-                    f"rf_stmt: unexpected {repr(s)}"
-                )
+        def visit_Module(self, node: Module) -> AST:
+            self.env = {
+                f.name: f for f in node.body if isinstance(f, FunctionDef)
+            }
+            return self.generic_visit(node)
 
     def reveal_functions(self, p: Module) -> Module:
-        env = self.get_env(p)
-        return Module([
-            self.rf_stmt(s, env) for s in p.body
-        ])
+        return fix_missing_locations(self.RevealFunctions().visit(p))
 
     ############################################################################
     # Overload Resolution
     ############################################################################
 
-    def resolve_exp(self, e: expr) -> expr:
-        match e:
-            case Constant() | Name() | FunRef():
-                return e
-            case Call(Name('len'), [arg]):
-                ty = typeof(arg)
-                arg = self.resolve_exp(arg)
-                return Call(
-                    Name('array_len' if isinstance(ty, ListType) else 'len'),
-                    [arg],
-                )
-            case Call(func, args):
-                return Call(
-                    self.resolve_exp(func),
-                    [self.resolve_exp(arg) for arg in args],
-                )
-            case UnaryOp(op, operand):
-                return UnaryOp(op, self.resolve_exp(operand))
-            case BinOp(left, op, right):
-                return BinOp(
-                    self.resolve_exp(left), op, self.resolve_exp(right)
-                )
-            case BoolOp(op, values):
-                return BoolOp(
-                    op, [self.resolve_exp(value) for value in values]
-                )
-            case Compare(left, ops, comparators):
-                return Compare(self.resolve_exp(left), ops, [
-                    self.resolve_exp(comparator) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return IfExp(
-                    self.resolve_exp(test),
-                    self.resolve_exp(body),
-                    self.resolve_exp(orelse),
-                )
-            case Tuple(elts, ctx):
-                return Tuple([self.resolve_exp(elt) for elt in elts], ctx)
-            case List(elts, ctx):
-                return List([self.resolve_exp(elt) for elt in elts], ctx)
-            case Subscript(value, slice, Load()):
-                ty = typeof(value)
-                value = self.resolve_exp(value)
-                slice = self.resolve_exp(slice)
-                return (
-                    Call(Name('array_load'), [value, slice])
-                    if isinstance(ty, ListType) else
-                    Subscript(value, slice, Load())
-                )
-            case _:
-                raise Exception(
-                    f"resolve_exp: unexpected {repr(e)}"
-                )
+    class Resolve(NodeTransformer):
 
-    def resolve_stmt(self, s: stmt) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.resolve_exp(value))
-            case Assign([Subscript(target, slice, Store())], value):
-                ty = typeof(target)
-                target = self.resolve_exp(target)
-                slice = self.resolve_exp(slice)
-                value = self.resolve_exp(value)
-                return (
-                    Expr(Call(Name('array_store'), [target, slice, value]))
-                    if isinstance(ty, ListType) else
-                    Assign([Subscript(target, slice, Store())], value)
+        def visit_Call(self, node: Call) -> AST:
+            if isinstance(node.func, Name) and node.func.id == 'len':
+                return Call(
+                    Name(
+                        'array_len'
+                        if isinstance(typeof(node.args[0]), ListType) else
+                        'len'
+                    ),
+                    [self.visit(node.args[0])]
                 )
-            case Assign(targets, value):
-                return Assign(
-                    [self.resolve_exp(target) for target in targets],
-                    self.resolve_exp(value),
-                )
-            case If(test, body, orelse):
-                return If(
-                    self.resolve_exp(test),
-                    [self.resolve_stmt(s) for s in body],
-                    [self.resolve_stmt(s) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.resolve_exp(test),
-                    [self.resolve_stmt(s) for s in body],
-                    [self.resolve_stmt(s) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.resolve_exp(value))
-            case FunctionDef(name, args, body, decorator_list, returns):
-                return FunctionDef(
-                    name,
-                    args,
-                    [self.resolve_stmt(s) for s in body],
-                    decorator_list,
-                    returns,
-                )
-            case _:
-                raise Exception(
-                    f"resolve_stmt: unexpected {repr(s)}"
-                )
+            else:
+                return self.generic_visit(node)
+
+        def visit_Subscript(self, node: Subscript) -> AST:
+            match node:
+                case (
+                    Subscript(value, slice, Load())
+                ) if isinstance(typeof(value), ListType):
+                    return Call(
+                        Name('array_load'),
+                        [self.visit(value), self.visit(slice)],
+                    )
+                case _:
+                    return self.generic_visit(node)
+
+        def visit_Assign(self, node: Assign) -> AST:
+            match node.targets:
+                case (
+                    [Subscript(target, slice, Store())]
+                ) if isinstance(typeof(target), ListType):
+                    return Expr(
+                        Call(
+                            Name('array_store'),
+                            [
+                                self.visit(target),
+                                self.visit(slice),
+                                self.visit(node.value),
+                            ],
+                        )
+                    )
+                case _:
+                    return self.generic_visit(node)
+
+        def visit_AnnAssign(self, node: AnnAssign) -> AST:
+            match node.target:
+                case (
+                    Subscript(target, slice, Store())
+                ) if isinstance(typeof(target), ListType):
+                    if node.value is None:
+                        return node
+                    return Expr(
+                        Call(
+                            Name('array_store'),
+                            [
+                                self.visit(target),
+                                self.visit(slice),
+                                self.visit(node.value),
+                            ],
+                        )
+                    )
+                case _:
+                    return self.generic_visit(node)
 
     def resolve(self, p: Module) -> Module:
-        return Module([
-            self.resolve_stmt(s) for s in p.body
-        ])
+        return fix_missing_locations(self.Resolve().visit(p))
 
     ############################################################################
     # Bounds Checking
     ############################################################################
 
-    def cb_exp(self, e: expr) -> expr:
-        match e:
-            case Constant() | Name() | FunRef():
-                return e
-            case Call(Name('array_load'), [value, slice]):
-                array = Name(generate_name('array'))
-                index = Name(generate_name('index'))
-                result = Name(generate_name('result'))
-                return Begin([
-                    Assign([array], self.cb_exp(value)),
-                    Assign([index], self.cb_exp(slice)),
-                    If(
-                        Compare(index, [GtE()], [Constant(0)]),
-                        [
-                            If(
-                                Compare(index, [Lt()], [
-                                    Call(Name('array_len'), [array])
-                                ]),
-                                [Assign(
-                                    [result],
-                                    Call(Name('array_load'), [array, index]),
-                                )],
-                                [Expr(Call(Name('exit'), []))],
-                            ),
-                        ],
-                        [Expr(Call(Name('exit'), []))],
-                    ),
-                ], result)
-            case Call(Name('array_store'), [target, slice, value]):
-                array = Name(generate_name('array'))
-                index = Name(generate_name('index'))
-                result = Name(generate_name('result'))
-                return Begin([
-                    Assign([array], self.cb_exp(target)),
-                    Assign([index], self.cb_exp(slice)),
-                    Assign([result], self.cb_exp(value)),
-                    If(
-                        Compare(index, [GtE()], [Constant(0)]),
-                        [
-                            If(
-                                Compare(index, [Lt()], [
-                                    Call(Name('array_len'), [array])
-                                ]),
-                                [Expr(Call(Name('array_store'), [
-                                    array, index, result
-                                ]))],
-                                [Expr(Call(Name('exit'), []))],
-                            ),
-                        ],
-                        [Expr(Call(Name('exit'), []))],
-                    ),
-                ], Constant(0))
-            case Call(func, args):
-                return Call(
-                    self.cb_exp(func),
-                    [self.cb_exp(arg) for arg in args],
-                )
-            case UnaryOp(op, operand):
-                return UnaryOp(op, self.cb_exp(operand))
-            case BinOp(left, op, right):
-                return BinOp(self.cb_exp(left), op, self.cb_exp(right))
-            case BoolOp(op, values):
-                return BoolOp(op, [self.cb_exp(value) for value in values])
-            case Compare(left, ops, comparators):
-                return Compare(self.cb_exp(left), ops, [
-                    self.cb_exp(comparator) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return IfExp(
-                    self.cb_exp(test),
-                    self.cb_exp(body),
-                    self.cb_exp(orelse),
-                )
-            case Tuple(elts, ctx):
-                return Tuple([self.cb_exp(elt) for elt in elts], ctx)
-            case List(elts, ctx):
-                return List([self.cb_exp(elt) for elt in elts], ctx)
-            case Subscript(value, slice, ctx):
-                return Subscript(self.cb_exp(value), self.cb_exp(slice), ctx)
-            case _:
-                raise Exception(
-                    f"cb_exp: unexpected {repr(e)}"
-                )
+    class CheckBounds(NodeTransformer):
 
-    def cb_stmt(self, s: stmt) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.cb_exp(value))
-            case Assign(targets, value):
-                return Assign(
-                    [self.cb_exp(target) for target in targets],
-                    self.cb_exp(value),
-                )
-            case If(test, body, orelse):
-                return If(
-                    self.cb_exp(test),
-                    [self.cb_stmt(s) for s in body],
-                    [self.cb_stmt(s) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.cb_exp(test),
-                    [self.cb_stmt(s) for s in body],
-                    [self.cb_stmt(s) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.cb_exp(value))
-            case FunctionDef(name, args, body, decorator_list, returns):
-                return FunctionDef(
-                    name,
-                    args,
-                    [self.cb_stmt(s) for s in body],
-                    decorator_list,
-                    returns,
-                )
-            case _:
-                raise Exception(
-                    f"cb_stmt: unexpected {repr(s)}"
-                )
+        def cb_array_load(self, value: expr, slice: expr) -> expr:
+            array = Name(generate_name('__array'))
+            index = Name(generate_name('__index'))
+            result = Name(generate_name('__result'))
+            source = """
+__unquote__[array] = __unquote__[value]
+__unquote__[index] = __unquote__[slice]
+if __unquote__[index] >= 0:
+    if __unquote__[index] < array_len(__unquote__[array]):
+        __unquote__[result] = array_load(
+            __unquote__[array], __unquote__[index]
+        )
+    else:
+        exit()
+else:
+    exit()
+"""
+            return Begin(quote(source).body, result)
+
+        def cb_array_store(
+            self, target: expr, slice: expr, value: expr
+        ) -> expr:
+            array = Name(generate_name('__array'))
+            index = Name(generate_name('__index'))
+            source = f"""
+__unquote__[array] = __unquote__[target]
+__unquote__[index] = __unquote__[slice]
+if __unquote__[index] >= 0:
+    if __unquote__[index] < array_len(__unquote__[array]):
+        array_store(
+            __unquote__[array], __unquote__[index], __unquote__[value]
+        )
+    else:
+        exit()
+else:
+    exit()
+"""
+            return Begin(quote(source).body, Constant(0))
+
+        def visit_Call(self, node: Call) -> AST:
+            match node:
+                case Call(Name('array_load'), [value, slice]):
+                    return self.cb_array_load(
+                        self.visit(value), self.visit(slice)
+                    )
+                case Call(Name('array_store'), [target, slice, value]):
+                    return self.cb_array_store(
+                        self.visit(target),
+                        self.visit(slice),
+                        self.visit(value),
+                    )
+                case _:
+                    return self.generic_visit(node)
 
     def check_bounds(self, p: Module) -> Module:
-        return Module([
-            self.cb_stmt(s) for s in p.body
-        ])
+        return fix_missing_locations(self.CheckBounds().visit(p))
+
+    ############################################################################
+    # Assignment Conversion
+    ############################################################################
+    class FreeVariables(NodeVisitor):
+
+        def __init__(self):
+            self.free_vars: dict[str, Type] = {}
+
+        def get(self) -> dict[str, Type]:
+            return self.free_vars
+
+        def visit(self, node: AST):
+            super().visit(node)
+            return self
+
+        def visit_Name(self, node: Name):
+            self.free_vars[node.id] = typeof(node)
+
+        def visit_Lambda(self, node: Lambda):
+            self.visit(node.body)
+            for arg in cast(list[str], node.args):
+                self.free_vars.pop(arg, None)
+
+    class FreeInLambda(NodeVisitor):
+
+        def __init__(self):
+            self.free_vars: dict[str, Type] = {}
+
+        def get(self) -> dict[str, Type]:
+            return self.free_vars
+
+        def visit(self, node: AST):
+            super().visit(node)
+            return self
+
+        def visit_Lambda(self, node: Lambda):
+            self.free_vars |= Compiler.FreeVariables().visit(node.body).get()
+
+    class ConvertAssignments(NodeTransformer):
+
+        def __init__(self):
+            self.convert_vars: dict[str, Type] = {}
+
+        def assigned_vars_exp(self, e: expr) -> dict[str, Type]:
+            match e:
+                case Name(id):
+                    return {id: typeof(e)}
+                case Subscript(value, _, _) | Attribute(value, _, _):
+                    return self.assigned_vars_exp(value)
+                case _:
+                    return {}
+
+        def assigned_vars_stmt(self, s: stmt) -> dict[str, Type]:
+            match s:
+                case Assign(targets, _):
+                    return {
+                        var: ty
+                        for target in targets
+                        for var, ty in self.assigned_vars_exp(target).items()
+                    }
+                case AnnAssign(target):
+                    return self.assigned_vars_exp(target)
+                case _:
+                    return {}
+
+        def visit_Name(self, node: Name) -> AST:
+            if node.id in self.convert_vars:
+                return Subscript(node, Constant(0), Load())
+            else:
+                return node
+
+        def visit_target(self, node: expr) -> Any:
+            match node:
+                case Name(id) if id in self.convert_vars:
+                    return Subscript(node, Constant(0), Store())
+                case _:
+                    return self.visit(node)
+
+        def visit_Assign(self, node: Assign) -> AST:
+            return Assign(
+                [self.visit_target(target) for target in node.targets],
+                self.visit(node.value),
+            )
+
+        def visit_AnnAssign(self, node: AnnAssign) -> AST:
+            return AnnAssign(
+                self.visit_target(node.target),
+                node.annotation,
+                None if node.value is None else self.visit(node.value),
+                node.simple,
+            )
+
+        def visit_FunctionDef(self, node: FunctionDef) -> AST:
+            free_vars = Compiler.FreeInLambda().visit(node).get()
+            assigned_vars = {
+                var: ty
+                for s in node.body
+                for var, ty in self.assigned_vars_stmt(s).items()
+            }
+            self.convert_vars = {
+                var: ty
+                for var, ty in free_vars.items()
+                if var in assigned_vars
+            }
+            args = cast(list[tuple[str, Type]], node.args)
+            convert_args = {
+                var: generate_name(var)
+                for var, _ in args if var in self.convert_vars
+            }
+            assigns = [
+                Assign(
+                    [Name(var)],
+                    Tuple(
+                        [
+                            Name(convert_args[var])
+                            if var in convert_args else
+                            Uninitialized(ty)
+                        ],
+                        Load(),
+                    ),
+                )
+                for var, ty in self.convert_vars.items()
+            ]
+            args = [(convert_args.get(var, var), ty) for var, ty in args]
+            node_ = cast(FunctionDef, self.generic_visit(node))
+            node_.args = cast(Any, args)
+            node_.body = assigns + node_.body
+            self.convert_vars.clear()
+            return node_
+
+    def convert_assignments(self, p: Module) -> Module:
+        return fix_missing_locations(self.ConvertAssignments().visit(p))
+
+    ############################################################################
+    # Closure Conversion
+    ############################################################################
+
+    class Escapes(NodeVisitor):
+        escapes: set[str] = set()
+
+        def get(self) -> set[str]:
+            return self.escapes
+
+        def visit(self, node: AST):
+            super().visit(node)
+            return self
+
+        def visit_FunRef(self, node: FunRef):
+            self.escapes.add(node.name)
+
+        def visit_Call(self, node: Call):
+            if not isinstance(node.func, (Name, FunRef)):
+                self.visit(node.func)
+            for arg in node.args:
+                self.visit(arg)
+
+    class CovertToClosures(NodeTransformer):
+
+        def __init__(self):
+            self.defs: list[FunctionDef] = []
+            self.escapes: set[str] = set()
+            self.clos_env: dict[str, Closure] = {}
+
+        def visit_Type(self, ty: Type) -> Type:
+            match ty:
+                case FunctionType(param_types, ret_type):
+                    return TupleType([FunctionType(
+                        [TupleType([]), *param_types], ret_type
+                    )])
+                case TupleType(types):
+                    return TupleType([self.visit_Type(t) for t in types])
+                case ListType(elt_type):
+                    return ListType(self.visit_Type(elt_type))
+                case _:
+                    return ty
+
+        def visit_FunRef(self, node: FunRef) -> AST:
+            return (
+                Closure(node.arity, [node])
+                if node.name in self.escapes else
+                node
+            )
+
+        def visit_Lambda(self, node: Lambda) -> AST:
+            name = generate_name('__lambda')
+            ty = cast(FunctionType, typeof(node))
+            env = generate_name('__env')
+            free_vars = Compiler.FreeVariables().visit(node).get()
+            param_types = [self.visit_Type(ty) for ty in ty.param_types]
+            args = [*zip(cast(list[str], node.args), param_types)]
+            clos_type = TupleType([Bottom(), *free_vars.values()])
+            args.insert(0, (env, clos_type))
+            body: list[stmt] = [
+                Assign(
+                    [Name(var)], Subscript(Name(env), Constant(i), Load())
+                )
+                for i, var in enumerate(free_vars, 1)
+            ]
+            body.append(Return(self.visit(node.body)))
+            ret_type = self.visit_Type(ty.ret_type)
+            self.defs.append(FunctionDef(
+                name, cast(Any, args), body, [], ret_type
+            ))
+            arity = len(args) - 1
+            func = FunRef(name, arity)
+            func_type = FunctionType([clos_type, *param_types], ret_type)
+            func.has_type = func_type  # type: ignore
+            return Closure(arity, [func, *[Name(var) for var in free_vars]])
+
+        def visit_Call(self, node: Call) -> AST:
+            if (
+                isinstance(node.func, Name) and
+                node.func.id in builtin_functions or
+                isinstance(node.func, FunRef) and
+                node.func.name not in self.escapes
+            ):
+                return self.generic_visit(node)
+            args = [self.visit(arg) for arg in node.args]
+            if isinstance(node.func, Name) and node.func.id in self.clos_env:
+                func = self.clos_env[node.func.id].args[0]
+                ty = cast(FunctionType, typeof(func)).param_types[0]
+                return Call(func, [UncheckedCast(node.func, ty), *args])
+            clos = Name(generate_name('__clos'))
+            return Begin(
+                [Assign([clos], self.visit(node.func))],
+                Call(
+                    Subscript(clos, Constant(0), Load()),
+                    [clos, *args],
+                )
+            )
+
+        def visit_Assign(self, node: Assign) -> AST:
+            node_ = cast(Assign, self.generic_visit(node))
+            match node_:
+                case Assign([Name(id)], value):
+                    if isinstance(value, Closure):
+                        self.clos_env[id] = value
+                    elif id in self.clos_env:
+                        del self.clos_env[id]
+            return node_
+
+        def visit_AnnAssign(self, node: AnnAssign) -> AST:
+            if node.value is None:
+                return self.generic_visit(node)
+            target = self.visit(node.target)
+            if isinstance(node.annotation, FunctionType):
+                self.returns = node.annotation.ret_type
+            value = self.visit(node.value)
+            if isinstance(target, Name):
+                if isinstance(value, Closure):
+                    self.clos_env[target.id] = value
+                elif target.id in self.clos_env:
+                    del self.clos_env[target.id]
+            return Assign([target], value)
+
+        def visit_FunctionDef(self, node: FunctionDef) -> AST:
+            clos_env = self.clos_env.copy()
+            node_ = cast(FunctionDef, self.generic_visit(node))
+            args = cast(list[tuple[str, Type]], node_.args)
+            args = [(arg, self.visit_Type(ty)) for arg, ty in args]
+            returns = node_.returns
+            if returns is not None:
+                returns = self.visit_Type(cast(Type, returns))
+            if node_.name in self.escapes:
+                args.insert(0, (generate_name('__env'), TupleType([Bottom()])))
+            node_.args = cast(Any, args)
+            node_.returns = returns
+            self.clos_env = clos_env
+            return node_
+
+        def visit_Module(self, node: Module) -> AST:
+            self.escapes = Compiler.Escapes().visit(node).get()
+            body = [self.visit(s) for s in node.body]
+            return Module([*self.defs, *body])
+
+    def convert_to_closures(self, p: Module) -> Module:
+        return fix_missing_locations(self.CovertToClosures().visit(p))
 
     ############################################################################
     # Limit Functions
     ############################################################################
 
-    def limit_exp(self, e: expr) -> expr:
-        match e:
-            case Constant() | Name() | FunRef():
-                return e
-            case Call(func, args):
-                if len(args) > 6:
-                    args = [*args[:5], Tuple(args[5:], Load())]
-                return Call(
-                    self.limit_exp(func),
-                    [self.limit_exp(arg) for arg in args],
-                )
-            case UnaryOp(op, operand):
-                return UnaryOp(op, self.limit_exp(operand))
-            case BinOp(left, op, right):
-                return BinOp(
-                    self.limit_exp(left), op, self.limit_exp(right)
-                )
-            case BoolOp(op, values):
-                return BoolOp(
-                    op, [self.limit_exp(value) for value in values]
-                )
-            case Compare(left, ops, comparators):
-                return Compare(self.limit_exp(left), ops, [
-                    self.limit_exp(comparator) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return IfExp(
-                    self.limit_exp(test),
-                    self.limit_exp(body),
-                    self.limit_exp(orelse),
-                )
-            case Tuple(elts, ctx):
-                return Tuple([self.limit_exp(elt) for elt in elts], ctx)
-            case List(elts, ctx):
-                return List([self.limit_exp(elt) for elt in elts], ctx)
-            case Subscript(value, slice, ctx):
-                return Subscript(
-                    self.limit_exp(value), self.limit_exp(slice), ctx
-                )
-            case _:
-                raise Exception(
-                    f"limit_exp: unexpected {repr(e)}"
-                )
+    class LimitFunctions(NodeTransformer):
 
-    def limit_stmt(self, s: stmt) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.limit_exp(value))
-            case Assign(targets, value):
-                return Assign(
-                    [self.limit_exp(target) for target in targets],
-                    self.limit_exp(value),
+        def visit_Call(self, node: Call) -> AST:
+            if len(node.args) > 6:
+                args = [*node.args[:5], Tuple(node.args[5:], Load())]
+                return Call(
+                    self.visit(node.func),
+                    [self.visit(arg) for arg in args],
                 )
-            case If(test, body, orelse):
-                return If(
-                    self.limit_exp(test),
-                    [self.limit_stmt(s) for s in body],
-                    [self.limit_stmt(s) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.limit_exp(test),
-                    [self.limit_stmt(s) for s in body],
-                    [self.limit_stmt(s) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.limit_exp(value))
-            case FunctionDef(name, args, body, decorator_list, returns):
-                args = cast(list[tuple[str, Type]], args)
-                if len(args) > 6:
-                    body = [
-                        Assign(
-                            [Name(id)],
-                            Subscript(Name('args'), Constant(i), Load()),
-                        )
-                        for i, (id, _) in enumerate(args[5:])
-                    ] + body
-                    args = [
-                        *args[:5],
-                        ('args', TupleType([ty for _, ty in args[5:]])),
-                    ]
-                return FunctionDef(
-                    name,
+            else:
+                return self.generic_visit(node)
+
+        def visit_FunctionDef(self, node: FunctionDef) -> AST:
+            args = cast(list[tuple[str, Type]], node.args)
+            if len(args) > 6:
+                args_id = generate_name('__args')
+                body = [
+                    Assign(
+                        [Name(id)],
+                        Subscript(Name(args_id), Constant(i), Load()),
+                    )
+                    for i, (id, _) in enumerate(args[5:])
+                ] + node.body
+                args = [
+                    *args[:5],
+                    (args_id, TupleType([ty for _, ty in args[5:]])),
+                ]
+                return self.generic_visit(FunctionDef(
+                    node.name,
                     cast(Any, args),
-                    [self.limit_stmt(s) for s in body],
-                    decorator_list,
-                    returns,
-                )
-            case _:
-                raise Exception(
-                    f"limit_stmt: unexpected {repr(s)}"
-                )
+                    body,
+                    node.decorator_list,
+                    node.returns,
+                ))
+            else:
+                return self.generic_visit(node)
 
     def limit_functions(self, p: Module) -> Module:
-        return Module([
-            self.limit_stmt(s) for s in p.body
-        ])
+        return fix_missing_locations(self.LimitFunctions().visit(p))
 
     ############################################################################
     # Expose Allocations
     ############################################################################
 
-    def ea_exp(self, e: expr) -> expr:
-        match e:
-            case Constant() | Name() | FunRef():
-                return e
-            case Call(func, args):
-                return Call(
-                    self.ea_exp(func), [self.ea_exp(arg) for arg in args]
-                )
-            case UnaryOp(op, operand):
-                return UnaryOp(op, self.ea_exp(operand))
-            case BinOp(left, op, right):
-                return BinOp(self.ea_exp(left), op, self.ea_exp(right))
-            case BoolOp(op, values):
-                return BoolOp(op, [self.ea_exp(value) for value in values])
-            case Compare(left, ops, comparators):
-                return Compare(self.ea_exp(left), ops, [
-                    self.ea_exp(comparator) for comparator in comparators
-                ])
-            case IfExp(test, body, orelse):
-                return IfExp(
-                    self.ea_exp(test),
-                    self.ea_exp(body),
-                    self.ea_exp(orelse),
-                )
-            case Tuple(elts, Load()):
-                length = len(elts)
-                size = length * 8 + 8
-                tmps = [
-                    (Name(generate_name('init')), self.ea_exp(elt))
-                    for elt in elts
-                ]
-                result = Name(generate_name('alloc'))
-                return Begin([
-                    *[Assign([tmp], e) for tmp, e in tmps],
-                    If(
-                        Compare(
-                            BinOp(
-                                GlobalValue('free_ptr'), Add(), Constant(size)
-                            ),
-                            [Lt()],
-                            [GlobalValue('fromspace_end')],
-                        ),
-                        [Expr(Constant(0))],
-                        [Collect(size)],
-                    ),
-                    Assign([result], Allocate(length, typeof(e))),
-                    *[
-                        Assign([Subscript(result, Constant(i), Store())], tmp)
-                        for i, (tmp, _) in enumerate(tmps)
-                    ],
-                ], result)
-            case List(elts, Load()):
-                length = len(elts)
-                size = length * 8 + 8
-                tmps = [
-                    (Name(generate_name('init')), self.ea_exp(elt))
-                    for elt in elts
-                ]
-                result = Name(generate_name('alloc'))
-                return Begin([
-                    *[Assign([tmp], e) for tmp, e in tmps],
-                    If(
-                        Compare(
-                            BinOp(
-                                GlobalValue('free_ptr'), Add(), Constant(size)
-                            ),
-                            [Lt()],
-                            [GlobalValue('fromspace_end')],
-                        ),
-                        [Expr(Constant(0))],
-                        [Collect(size)],
-                    ),
-                    Assign([result], AllocateArray(length, typeof(e))),
-                    *[
-                        Expr(Call(
-                            Name('array_store'), [result, Constant(i), tmp]
-                        ))
-                        for i, (tmp, _) in enumerate(tmps)
-                    ],
-                ], result)
-            case Subscript(value, slice, ctx):
-                return Subscript(self.ea_exp(value), self.ea_exp(slice), ctx)
-            case Begin(body, result):
-                return Begin(
-                    [self.ea_stmt(s) for s in body], self.ea_exp(result)
-                )
-            case _:
-                raise Exception(
-                    f"ea_exp: unexpected {repr(e)}"
-                )
+    class ExposeAllocation(NodeTransformer):
 
-    def ea_stmt(self, s: stmt) -> stmt:
-        match s:
-            case Expr(value):
-                return Expr(self.ea_exp(value))
-            case Assign(targets, value):
-                return Assign(targets, self.ea_exp(value))
-            case If(test, body, orelse):
-                return If(
-                    self.ea_exp(test),
-                    [self.ea_stmt(s) for s in body],
-                    [self.ea_stmt(s) for s in orelse],
-                )
-            case While(test, body, orelse):
-                return While(
-                    self.ea_exp(test),
-                    [self.ea_stmt(s) for s in body],
-                    [self.ea_stmt(s) for s in orelse],
-                )
-            case Return(value):
-                return s if value is None else Return(self.ea_exp(value))
-            case FunctionDef(name, args, body, decorator_list, returns):
-                return FunctionDef(
-                    name,
-                    args,
-                    [self.ea_stmt(s) for s in body],
-                    decorator_list,
-                    returns,
-                )
-            case _:
-                raise Exception(
-                    f"ea_stmt: unexpected {repr(s)}"
-                )
+        def allocate(
+            self, elts: list[expr], alloc: expr
+        ) -> tuple[Begin, list[Name]]:
+            length = len(elts)
+            size = length * 8 + 8
+            tmps = [
+                (Name(generate_name('__init')), self.visit(elt))
+                for elt in elts
+            ]
+            result = Name(generate_name('__alloc'))
+            source = f"""
+if __global__.free_ptr + {size} < __global__.fromspace_end:
+    0
+else:
+    __collect__({size})
+__unquote__[result] = __unquote__[alloc]
+"""
+            node = Begin([
+                *[Assign([tmp], e) for tmp, e in tmps],
+                *quote(source).body,
+            ], result)
+            return node, [tmp for tmp, _ in tmps]
+
+        def visit_Tuple(self, node: Tuple) -> AST:
+            if not isinstance(node.ctx, Load):
+                return self.generic_visit(node)
+            node_, tmps = self.allocate(
+                node.elts, Allocate(len(node.elts), typeof(node))
+            )
+            node_.body += [
+                Assign([Subscript(node_.result, Constant(i), Store())], tmp)
+                for i, tmp in enumerate(tmps)
+            ]
+            return node_
+
+        def visit_List(self, node: List) -> AST:
+            if not isinstance(node.ctx, Load):
+                return self.generic_visit(node)
+            node_, tmps = self.allocate(
+                node.elts, AllocateArray(len(node.elts), typeof(node))
+            )
+            node_.body += [
+                Expr(Call(
+                    Name('array_store'), [node_.result, Constant(i), tmp]
+                ))
+                for i, tmp in enumerate(tmps)
+            ]
+            return node_
+
+        def visit_Closure(self, node: Closure) -> AST:
+            ty = cast(FunctionType, cast(TupleType, typeof(node)).types[0])
+            ty.param_types[0] = TupleType([Bottom()])
+            node_, tmps = self.allocate(
+                node.args,
+                AllocateClosure(
+                    len(node.args),
+                    TupleType(
+                        [Bottom(), *[typeof(arg) for arg in node.args[1:]]]
+                    ),
+                    node.arity,
+                ),
+            )
+            node_.body += [
+                Assign([Subscript(node_.result, Constant(i), Store())], tmp)
+                for i, tmp in enumerate(tmps)
+            ]
+            return UncheckedCast(node_, TupleType([ty]))
 
     def expose_allocation(self, p: Module) -> Module:
-        return Module([
-            self.ea_stmt(s) for s in p.body
-        ])
+        return fix_missing_locations(self.ExposeAllocation().visit(p))
 
     ############################################################################
     # Remove Complex Operands
@@ -1128,7 +1165,7 @@ class Compiler:
         self, e: expr, tmps: Temporaries, need_atomic: bool
     ) -> tuple[expr, Temporaries]:
         if need_atomic:
-            tmp = Name(generate_name('tmp'))
+            tmp = Name(generate_name('__tmp'))
             return tmp, tmps + [(tmp, e)]
         else:
             return e, tmps
@@ -1140,20 +1177,18 @@ class Compiler:
         match e:
             case Constant() | Name() | GlobalValue():
                 return e, []
-            case Allocate() | AllocateArray() | FunRef():
-                return self.rco_atom(e, [], need_atomic)
             case Call(func, args):
-                func, tmps_body = self.rco_exp(func, True)
+                func, tmps = self.rco_exp(func, True)
                 args = []
                 for arg in e.args:
                     arg, tmps_arg = self.rco_exp(arg, True)
                     args.append(arg)
-                    tmps_body += tmps_arg
-                return self.rco_atom(Call(func, args), tmps_body, need_atomic)
+                    tmps += tmps_arg
+                return self.rco_atom(Call(func, args), tmps, need_atomic)
             case UnaryOp(op, operand):
-                operand, tmps_body = self.rco_exp(operand, True)
+                operand, tmps = self.rco_exp(operand, True)
                 return self.rco_atom(
-                    UnaryOp(op, operand), tmps_body, need_atomic
+                    UnaryOp(op, operand), tmps, need_atomic
                 )
             case BinOp(left, op, right):
                 left, tmps_left = self.rco_exp(left, True)
@@ -1184,11 +1219,11 @@ class Compiler:
                 return self.rco_atom(
                     IfExp(test, body, orelse), tmps, need_atomic
                 )
-            case Subscript(value, slice, ctx):
+            case Subscript(value, slice, Load()):
                 value, tmps_value = self.rco_exp(value, True)
                 slice, tmps_slice = self.rco_exp(slice, True)
                 return self.rco_atom(
-                    Subscript(value, slice, ctx),
+                    Subscript(value, slice, Load()),
                     tmps_value + tmps_slice,
                     need_atomic,
                 )
@@ -1197,13 +1232,16 @@ class Compiler:
                 result, tmps = self.rco_exp(result, False)
                 body += self.tmps_to_stmts(tmps)
                 if need_atomic:
-                    tmp = Name(generate_name('tmp'))
+                    tmp = Name(generate_name('__tmp'))
                     return tmp, [(tmp, Begin(body, result))]
                 return Begin(body, result), []
-            case _:
-                raise Exception(
-                    f"rco_exp: unexpected {repr(e)}"
+            case UncheckedCast(value, ty):
+                value, tmps = self.rco_exp(value, True)
+                return self.rco_atom(
+                    UncheckedCast(value, ty), tmps, need_atomic
                 )
+            case _:
+                return self.rco_atom(e, [], need_atomic)
 
     def rco_pred(self, test: expr) -> tuple[expr, Temporaries]:
         test, tmps = self.rco_exp(test, False)
@@ -1219,11 +1257,20 @@ class Compiler:
                     *self.tmps_to_stmts(tmps),
                     Expr(value),
                 ]
-            case Assign(targets, value):
+            case Assign([Name(id)], value):
                 value, tmps = self.rco_exp(value, False)
                 return [
                     *self.tmps_to_stmts(tmps),
-                    Assign(targets, value),
+                    Assign([Name(id)], value),
+                ]
+            case Assign([Subscript(target, slice, Store())], value):
+                target, tmps_target = self.rco_exp(target, True)
+                slice, tmps_slice = self.rco_exp(slice, True)
+                value, tmps_value = self.rco_exp(value, True)
+                tmps = tmps_target + tmps_slice + tmps_value
+                return [
+                    *self.tmps_to_stmts(tmps),
+                    Assign([Subscript(target, slice, Store())], value),
                 ]
             case If(test, body, orelse):
                 test, tmps = self.rco_pred(test)
@@ -1258,7 +1305,7 @@ class Compiler:
                     returns
                 )]
             case _:
-                raise Exception(
+                raise ValueError(
                     f"rco_stmt: unexpected {repr(s)}"
                 )
 
@@ -1294,9 +1341,10 @@ class Compiler:
         cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]],
     ) -> Promise[list[stmt]]:
+        EFFECTFUL_TYPES = (
+            Call, Allocate, AllocateArray, AllocateClosure
+        )
         match e:
-            case Call() | Allocate() | AllocateArray():
-                return Promise(lambda: [Expr(e), *cont.force()])
             case IfExp(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
                 body = self.explicate_effect(body, goto, basic_blocks)
@@ -1309,7 +1357,10 @@ class Compiler:
                     basic_blocks,
                 )
             case _:
-                return cont
+                return (
+                    Promise(lambda: [Expr(e), *cont.force()])
+                    if isinstance(e, EFFECTFUL_TYPES) else cont
+                )
 
     def explicate_assign(
         self,
@@ -1446,7 +1497,7 @@ class Compiler:
                     value = Constant(0)
                 return self.explicate_tail(value, basic_blocks)
             case _:
-                raise Exception(
+                raise ValueError(
                     f"explicate_stmt: unexpected {repr(s)}"
                 )
 
@@ -1494,7 +1545,7 @@ class Compiler:
             case GlobalValue(id):
                 return Global(id)
             case _:
-                raise Exception(
+                raise ValueError(
                     f"select_arg: unexpected {repr(e)}"
                 )
 
@@ -1507,7 +1558,7 @@ class Compiler:
             case Mult():
                 return 'imulq'
             case _:
-                raise Exception(
+                raise ValueError(
                     f"select_op: unexpected {repr(op)}"
                 )
 
@@ -1526,12 +1577,12 @@ class Compiler:
             case GtE():
                 return 'ge'
             case _:
-                raise Exception(
+                raise ValueError(
                     f"select_cmp: unexpected {repr(op)}"
                 )
 
     def select_call(self, id: str, args: list[expr]) -> list[instr]:
-        BUILTIN_FUNCTIONS = {
+        EXTERNALS = {
             'input_int': 'read_int',
             'print': 'print_int',
             'exit': 'exit',
@@ -1539,6 +1590,14 @@ class Compiler:
         if id == 'exit' and len(args) == 0:
             args = [Constant(255)]
         match id, args:
+            case 'arity', [arg]:
+                MASK = ((1 << 5) - 1) << 57
+                return [
+                    Instr('movq', [self.select_arg(arg), Reg('r11')]),
+                    Instr('movq', [Deref('r11', 0), Reg('rax')]),
+                    Instr('andq', [Immediate(MASK), Reg('rax')]),
+                    Instr('sarq', [Immediate(57), Reg('rax')]),
+                ]
             case 'len', [arg]:
                 MASK = ((1 << 6) - 1) << 1
                 return [
@@ -1582,8 +1641,8 @@ class Compiler:
                     Instr('addq', [self.select_arg(target), Reg('r11')]),
                     Instr('movq', [self.select_arg(value), Deref('r11', 8)]),
                 ]
-            case _ if id in BUILTIN_FUNCTIONS:
-                func = BUILTIN_FUNCTIONS[id]
+            case _ if id in EXTERNALS:
+                func = EXTERNALS[id]
                 return [
                     *[
                         Instr('movq', [self.select_arg(arg), Reg(id)])
@@ -1599,6 +1658,31 @@ class Compiler:
                     ],
                     IndirectCallq(Variable(id), len(args)),
                 ]
+
+    def select_tag_tuple(
+        self, length: int, types: list[Type], arity: int = 0
+    ) -> int:
+        tag = 1
+        tag |= length << 1
+        for i, ty in enumerate(types, 7):
+            tag |= int(not isinstance(ty, UNBOXED_TYPES)) << i
+        tag |= arity << 57
+        return tag & ((1 << 63) - 1)
+
+    def select_tag_array(self, length: int, ty: Type) -> int:
+        tag = 1
+        tag |= int(not isinstance(ty, UNBOXED_TYPES)) << 1
+        tag |= length << 2
+        tag |= 1 << 62
+        return tag & ((1 << 63) - 1)
+
+    def select_alloc(self, size: int, tag: int) -> list[instr]:
+        return [
+            Instr('movq', [Global('free_ptr'), Reg('r11')]),
+            Instr('addq', [Immediate(size), Global('free_ptr')]),
+            Instr('movq', [Immediate(tag), Deref('r11', 0)]),
+            Instr('movq', [Reg('r11'), Reg('rax')]),
+        ]
 
     def select_exp(self, e: expr) -> list[instr]:
         match e:
@@ -1641,40 +1725,29 @@ class Compiler:
                     Instr('movq', [Deref('r11', 8 * slice + 8), Reg('rax')]),
                 ]
             case Allocate(length, TupleType(types)):
-                size = length * 8 + 8
-                tag = 0
-                for ty in types:
-                    tag = (tag << 1) | int(
-                        not isinstance(ty, (IntType, BoolType, VoidType))
-                    )
-                tag = (tag << 6) | length
-                tag = (tag << 1) | 1
-                return [
-                    Instr('movq', [Global('free_ptr'), Reg('r11')]),
-                    Instr('addq', [Immediate(size), Global('free_ptr')]),
-                    Instr('movq', [Immediate(tag), Deref('r11', 0)]),
-                    Instr('movq', [Reg('r11'), Reg('rax')]),
-                ]
-            case AllocateArray(length, ty):
-                size = length * 8 + 8
-                tag = 1
-                tag = (tag << 60) | length
-                tag = (tag << 1) | int(
-                    not isinstance(ty, (IntType, BoolType, VoidType))
+                return self.select_alloc(
+                    length * 8 + 8, self.select_tag_tuple(length, types)
                 )
-                tag = (tag << 1) | 1
-                return [
-                    Instr('movq', [Global('free_ptr'), Reg('r11')]),
-                    Instr('addq', [Immediate(size), Global('free_ptr')]),
-                    Instr('movq', [Immediate(tag), Deref('r11', 0)]),
-                    Instr('movq', [Reg('r11'), Reg('rax')]),
-                ]
+            case AllocateArray(length, ty):
+                return self.select_alloc(
+                    length * 8 + 8, self.select_tag_array(length, ty)
+                )
+            case AllocateClosure(length, TupleType(types), arity):
+                return self.select_alloc(
+                    length * 8 + 8, self.select_tag_tuple(length, types, arity)
+                )
             case FunRef(name):
                 return [
                     Instr('leaq', [Global(name), Reg('rax')])
                 ]
+            case Uninitialized(_):
+                return [
+                    Instr('movq', [Immediate(0), Reg('rax')])
+                ]
+            case UncheckedCast(value, _):
+                return self.select_exp(value)
             case _:
-                raise Exception(
+                raise ValueError(
                     f"select_exp: unexpected {repr(e)}"
                 )
 
@@ -1746,7 +1819,7 @@ class Compiler:
                         instrs.append(Jump(label_name(f'{name}_conclusion')))
                 return instrs
             case _:
-                raise Exception(
+                raise ValueError(
                     f"select_stmt: unexpected {repr(s)}"
                 )
 
@@ -2492,15 +2565,16 @@ class Compiler:
         return f
 
     def prelude_and_conclusion(self, p: X86ProgramDefs) -> X86Program:
-        p_ = X86Program(dict(
-            item
+        p_ = X86Program({
+            l: instrs
             for f in p.defs if isinstance(f, X86FunctionDef)
-            for item in self.prelude_and_conclusion_function(f).body.items()
-        ))
+            for l, instrs in self
+            .prelude_and_conclusion_function(f)
+            .body.items()
+        })
         if FLAGS['remove_jumps']:
             print("## prelude_and_conclusion\n", file=sys.stderr)
             print(p_, file=sys.stderr)
             p_ = self.remove_jumps(p_)
             print("## remove_jumps\n", file=sys.stderr)
-            print(p_, file=sys.stderr)
         return p_
