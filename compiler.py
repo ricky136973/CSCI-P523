@@ -96,6 +96,7 @@ from x86_ast import *
 
 FLAGS = {
     'partial_eval': True,
+    'optimize_known_calls': True,
     'constant_propagation': True,
     'remove_jumps': True,
 }
@@ -976,7 +977,11 @@ else:
             ):
                 return self.generic_visit(node)
             args = [self.visit(arg) for arg in node.args]
-            if isinstance(node.func, Name) and node.func.id in self.clos_env:
+            if (
+                FLAGS['optimize_known_calls'] and
+                isinstance(node.func, Name) and
+                node.func.id in self.clos_env
+            ):
                 func = self.clos_env[node.func.id].args[0]
                 ty = cast(FunctionType, typeof(func)).param_types[0]
                 return Call(func, [UncheckedCast(node.func, ty), *args])
@@ -1012,6 +1017,23 @@ else:
                 elif target.id in self.clos_env:
                     del self.clos_env[target.id]
             return Assign([target], value)
+
+        def visit_If(self, node: If) -> AST:
+            test = self.visit(node.test)
+            clos_env = self.clos_env.copy()
+            body = [self.visit(s) for s in node.body]
+            self.clos_env, clos_env = clos_env, self.clos_env.copy()
+            orelse = [self.visit(s) for s in node.orelse]
+            for id, clos in clos_env.items():
+                if id in self.clos_env and self.clos_env[id] != clos:
+                    del self.clos_env[id]
+            return If(test, body, orelse)
+
+        def visit_While(self, node: While) -> AST:
+            self.clos_env.clear()
+            node_ = self.generic_visit(node)
+            self.clos_env.clear()
+            return node_
 
         def visit_FunctionDef(self, node: FunctionDef) -> AST:
             clos_env = self.clos_env.copy()
