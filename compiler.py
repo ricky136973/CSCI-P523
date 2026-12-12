@@ -9,6 +9,7 @@ from ast import (
     Attribute,
     BinOp,
     BoolOp,
+    Break,
     Call,
     Compare,
     Constant,
@@ -72,6 +73,9 @@ from utils import (
     Allocate,
     AllocateArray,
     AllocateClosure,
+    AnnLambda,
+    AnyType,
+    Begin,
     BoolType,
     Bottom,
     Closure,
@@ -81,13 +85,17 @@ from utils import (
     FunRef,
     GlobalValue,
     Goto,
+    Inject,
     IntType,
     ListType,
+    Project,
+    TagOf,
     TailCall,
     TupleType,
     Type,
     UncheckedCast,
     Uninitialized,
+    ValueOf,
     VoidType,
     builtin_functions,
     generate_name,
@@ -96,6 +104,7 @@ from x86_ast import *
 
 FLAGS = {
     'partial_eval': True,
+    'dynamic': False,
     'optimize_known_calls': True,
     'constant_propagation': True,
     'remove_jumps': True,
@@ -104,9 +113,10 @@ FLAGS = {
 Binding = tuple[Name, expr]
 Temporaries = list[Binding]
 
-
-class Begin(utils.Begin):
-    _fields: ClassVar[tuple[str, ...]] = ('body', 'result')
+AnnLambda._fields = ('params', 'ret_type', 'body')
+Begin._fields = ('body', 'result')
+TagOf._fields = ('value',)
+ValueOf._fields = ('value',)
 
 
 class CFunctionDef(FunctionDef):
@@ -187,11 +197,11 @@ CALLEE_SAVED_REGS = [
 ]
 
 ROOT_TYPES = (
-    TupleType, ListType
+    TupleType, ListType, AnyType
 )
 
 UNBOXED_TYPES = (
-    Bottom, IntType, BoolType, VoidType
+    IntType, BoolType, VoidType, Bottom
 )
 
 
@@ -230,6 +240,52 @@ def typeof(e: expr) -> Type:
     return e.has_type
 
 
+def tagof(ty: Type) -> int:
+    match ty:
+        case IntType():
+            return 0b001
+        case BoolType():
+            return 0b100
+        case TupleType():
+            return 0b010
+        case FunctionType():
+            return 0b011
+        case VoidType():
+            return 0b101
+        case ListType():
+            return 0b110
+        case _:
+            raise ValueError(
+                f"tagof: unexpected {repr(ty)}"
+            )
+
+
+def Type_eq(self: Type, value: object) -> bool:
+    match self, value:
+        case (
+            IntType(), IntType()
+        ) | (
+            BoolType(), BoolType()
+        ) | (
+            VoidType(), VoidType()
+        ):
+            return True
+        case ListType(elt_type1), ListType(elt_type2):
+            return elt_type1 == elt_type2
+        case TupleType(types1), TupleType(types2):
+            return types1 == types2
+        case (
+            FunctionType(param_types1, ret_type1),
+            FunctionType(param_types2, ret_type2),
+        ):
+            return param_types1 == param_types2 and ret_type1 == ret_type2
+        case _:
+            return False
+
+
+Type.__eq__ = Type_eq
+
+
 class Quote(NodeTransformer):
 
     def __init__(self, globals_: dict[str, Any], locals_: dict[str, Any]):
@@ -263,11 +319,11 @@ class Quote(NodeTransformer):
 
 
 def quote(source: str) -> Module:
-    back = inspect.currentframe().f_back  # type: ignore
+    currentframe = inspect.currentframe()
+    assert currentframe is not None
+    back = currentframe.f_back
     assert back is not None
-    globals_ = back.f_globals
-    locals_ = back.f_locals
-    return Quote(globals_, locals_).visit(parse(source))
+    return Quote(back.f_globals, back.f_locals).visit(parse(source))
 
 
 class Compiler:
@@ -536,7 +592,7 @@ class Compiler:
                 cast(Any, []),
                 [
                     *[s for s in body if not isinstance(s, FunctionDef)],
-                    Return(Constant(0))
+                    Return(Constant(0)),
                 ],
                 [],
                 IntType(),
@@ -726,7 +782,7 @@ else:
         ) -> expr:
             array = Name(generate_name('__array'))
             index = Name(generate_name('__index'))
-            source = f"""
+            source = """
 __unquote__[array] = __unquote__[target]
 __unquote__[index] = __unquote__[slice]
 if __unquote__[index] >= 0:
@@ -760,8 +816,252 @@ else:
         return fix_missing_locations(self.CheckBounds().visit(p))
 
     ############################################################################
+    # Cast Insertion
+    ############################################################################
+
+    class CastInsert(NodeTransformer):
+
+        def visit_Constant(self, node: Constant) -> AST:
+            match node:
+                case Constant(bool()):
+                    return Inject(node, BoolType())
+                case Constant(int()):
+                    return Inject(node, IntType())
+                case _:
+                    return node
+
+        def visit_UnaryOp(self, node: UnaryOp) -> AST:
+            operand = self.visit(node.operand)
+            match node.op:
+                case USub():
+                    return Inject(Project(operand, IntType()), IntType())
+                case Not():
+                    return Inject(Project(operand, BoolType()), BoolType())
+                case op:
+                    return UnaryOp(op, operand)
+
+        def visit_BinOp(self, node: BinOp) -> AST:
+            left = self.visit(node.left)
+            right = self.visit(node.right)
+            match node.op:
+                case Add() | Sub() | Mult():
+                    return Inject(
+                        BinOp(
+                            Project(left, IntType()),
+                            node.op,
+                            Project(right, IntType()),
+                        ),
+                        IntType(),
+                    )
+                case op:
+                    return BinOp(left, op, right)
+
+        def visit_Compare(self, node: Compare) -> Any:
+            left = self.visit(node.left)
+            ops = [self.visit(op) for op in node.ops]
+            comparators = [self.visit(c) for c in node.comparators]
+            for op in ops:
+                if op in (Lt(), LtE(), Gt(), GtE()):
+                    return Inject(
+                        Compare(
+                            Project(left, IntType()),
+                            ops,
+                            [Project(c, IntType()) for c in comparators],
+                        ),
+                        BoolType(),
+                    )
+            return Inject(Compare(left, ops, comparators), BoolType())
+
+        def visit_IfExp(self, node: IfExp) -> AST:
+            return IfExp(
+                Project(self.visit(node.test), BoolType()),
+                self.visit(node.body),
+                self.visit(node.orelse),
+            )
+
+        def visit_Tuple(self, node: Tuple) -> AST:
+            elts = [self.visit(e) for e in node.elts]
+            return Inject(
+                Tuple(elts, Load()), TupleType([AnyType()] * len(elts))
+            )
+
+        def visit_List(self, node: List) -> AST:
+            elts = [self.visit(e) for e in node.elts]
+            return Inject(List(elts, Load()), ListType(AnyType()))
+
+        def visit_Lambda(self, node: Lambda) -> AST:
+            params: list[tuple[str, Type]] = [
+                (arg, AnyType()) for arg in cast(list[str], node.args)
+            ]
+            body = self.visit(node.body)
+            return Inject(
+                AnnLambda(params, AnyType(), body),
+                FunctionType([AnyType()] * len(params), AnyType()),
+            )
+
+        def visit_Call(self, node: Call) -> AST:
+            func = self.visit(node.func)
+            args = [self.visit(arg) for arg in node.args]
+            match func, args:
+                case Name('input_int'), []:
+                    return Inject(Call(func, []), IntType())
+                case Name('print'), [arg]:
+                    return Inject(
+                        Call(func, [Project(arg, IntType())]), VoidType()
+                    )
+                case Name('len'), [arg]:
+                    return Inject(
+                        Call(Name('len'), [Project(arg, TupleType([]))]),
+                        IntType(),
+                    )
+                case Name('array_len'), [arg]:
+                    return Inject(
+                        Call(
+                            Name('array_len'),
+                            [Project(arg, ListType(AnyType()))],
+                        ),
+                        IntType(),
+                    )
+                case Name('array_load'), [value, slice]:
+                    return Call(Name('array_load'), [
+                        Project(value, ListType(AnyType())),
+                        Project(slice, IntType()),
+                    ])
+                case Name('array_store'), [target, slice, value]:
+                    return Inject(
+                        Call(Name('array_store'), [
+                            Project(target, ListType(AnyType())),
+                            Project(slice, IntType()),
+                            value,
+                        ]),
+                        VoidType(),
+                    )
+                case Name(), _:
+                    return Call(func, args)
+                case _:
+                    func = Project(
+                        func, FunctionType([AnyType()] * len(args), AnyType())
+                    )
+                    return Call(func, args)
+
+        def visit_Subscript(self, node: Subscript) -> AST:
+            return Call(Name('any_load'), [
+                self.visit(node.value),
+                Project(self.visit(node.slice), IntType()),
+            ])
+
+        def visit_If(self, node: If) -> AST:
+            return If(
+                Project(self.visit(node.test), BoolType()),
+                [self.visit(s) for s in node.body],
+                [self.visit(s) for s in node.orelse],
+            )
+
+        def visit_While(self, node: While) -> AST:
+            return While(
+                Project(self.visit(node.test), BoolType()),
+                [self.visit(s) for s in node.body],
+                [self.visit(s) for s in node.orelse],
+            )
+
+    if FLAGS['dynamic']:
+        def cast_insert(self, p: Module) -> Module:
+            return fix_missing_locations(self.CastInsert().visit(p))
+
+    ############################################################################
+    # Reveal Casts
+    ############################################################################
+
+    class RevealCasts(NodeTransformer):
+
+        def visit_Inject(self, node: Inject) -> AST:
+            return Call(Name('make_any'), [
+                self.visit(node.value), Constant(tagof(node.typ))
+            ])
+
+        def visit_Project(self, node: Project) -> AST:
+            match node.value:
+                case Inject(value, typ) if typ == node.typ:
+                    return self.visit(value)
+            tmp = Name(generate_name('__tmp'))
+            value = ValueOf(tmp, node.typ)
+            exit = Expr(Call(Name('exit'), []))
+            body: list[stmt] = [
+                Assign([tmp], self.visit(node.value)),
+                If(
+                    Compare(
+                        TagOf(tmp), [NotEq()], [Constant(tagof(node.typ))]
+                    ),
+                    [exit],
+                    [],
+                )
+            ]
+            match node.typ:
+                case TupleType(types):
+                    body.append(If(
+                        Compare(
+                            Call(Name('len'), [value]),
+                            [NotEq()],
+                            [Constant(len(types))],
+                        ),
+                        [exit],
+                        [],
+                    ))
+                case FunctionType(param_types):
+                    body.append(If(
+                        Compare(
+                            Call(Name('arity'), [value]),
+                            [NotEq()],
+                            [Constant(len(param_types))],
+                        ),
+                        [exit],
+                        [],
+                    ))
+            return Begin(body, value)
+
+        def visit_Call(self, node: Call) -> AST:
+            func = self.visit(node.func)
+            args = [self.visit(arg) for arg in node.args]
+            match func, args:
+                case Name('any_load'), [value, slice]:
+                    tmp = Name(generate_name('__tmp'))
+                    index = Name(generate_name('__index'))
+                    return Begin([
+                        Assign([tmp], value),
+                        Assign([index], slice),
+                        If(
+                            Compare(
+                                TagOf(tmp),
+                                [NotEq()],
+                                [Constant(tagof(TupleType([])))],
+                            ),
+                            [Expr(Call(Name('exit'), []))],
+                            [],
+                        ),
+                        If(
+                            Compare(index, [Lt()], [Constant(0)]),
+                            [Expr(Call(Name('exit'), []))],
+                            [],
+                        ),
+                        If(
+                            Compare(
+                                index, [GtE()], [Call(Name('any_len'), [tmp])]
+                            ),
+                            [Expr(Call(Name('exit'), []))],
+                            [],
+                        ),
+                    ], Call(Name('any_load_unsafe'), [tmp, index]))
+                case _:
+                    return Call(func, args)
+
+    if FLAGS['dynamic']:
+        def reveal_casts(self, p: Module) -> Module:
+            return fix_missing_locations(self.RevealCasts().visit(p))
+
+    ############################################################################
     # Assignment Conversion
     ############################################################################
+
     class FreeVariables(NodeVisitor):
 
         def __init__(self):
@@ -782,6 +1082,11 @@ else:
             for arg in cast(list[str], node.args):
                 self.free_vars.pop(arg, None)
 
+        def visit_AnnLambda(self, node: AnnLambda):
+            self.visit(node.body)
+            for arg, _ in node.params:
+                self.free_vars.pop(arg, None)
+
     class FreeInLambda(NodeVisitor):
 
         def __init__(self):
@@ -795,6 +1100,9 @@ else:
             return self
 
         def visit_Lambda(self, node: Lambda):
+            self.free_vars |= Compiler.FreeVariables().visit(node.body).get()
+
+        def visit_AnnLambda(self, node: AnnLambda):
             self.free_vars |= Compiler.FreeVariables().visit(node.body).get()
 
     class ConvertAssignments(NodeTransformer):
@@ -957,7 +1265,7 @@ else:
                 )
                 for i, var in enumerate(free_vars, 1)
             ]
-            body.append(Return(self.visit(node.body)))
+            body.append(Return(Compiler.CovertToClosures().visit(node.body)))
             ret_type = self.visit_Type(ty.ret_type)
             self.defs.append(FunctionDef(
                 name, cast(Any, args), body, [], ret_type
@@ -967,6 +1275,11 @@ else:
             func_type = FunctionType([clos_type, *param_types], ret_type)
             func.has_type = func_type  # type: ignore
             return Closure(arity, [func, *[Name(var) for var in free_vars]])
+
+        def visit_AnnLambda(self, node: AnnLambda) -> AST:
+            return self.visit_Lambda(Lambda(
+                cast(Any, [arg for arg, _ in node.params]), node.body
+            ))
 
         def visit_Call(self, node: Call) -> AST:
             if (
@@ -1030,10 +1343,15 @@ else:
             return If(test, body, orelse)
 
         def visit_While(self, node: While) -> AST:
+            clos_env = self.clos_env.copy()
             self.clos_env.clear()
-            node_ = self.generic_visit(node)
+            body = [self.visit(s) for s in node.body]
+            for id, clos in clos_env.items():
+                if id in self.clos_env and self.clos_env[id] != clos:
+                    del self.clos_env[id]
+            orelse = [self.visit(s) for s in node.orelse]
             self.clos_env.clear()
-            return node_
+            return While(self.visit(node.test), body, orelse)
 
         def visit_FunctionDef(self, node: FunctionDef) -> AST:
             clos_env = self.clos_env.copy()
@@ -1362,6 +1680,7 @@ __unquote__[result] = __unquote__[alloc]
         e: expr,
         cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]],
+        breakto: Optional[Promise[list[stmt]]],
     ) -> Promise[list[stmt]]:
         EFFECTFUL_TYPES = (
             Call, Allocate, AllocateArray, AllocateClosure
@@ -1369,14 +1688,21 @@ __unquote__[result] = __unquote__[alloc]
         match e:
             case IfExp(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
-                body = self.explicate_effect(body, goto, basic_blocks)
-                orelse = self.explicate_effect(orelse, goto, basic_blocks)
-                return self.explicate_pred(test, body, orelse, basic_blocks)
+                body = self.explicate_effect(
+                    body, goto, basic_blocks, breakto
+                )
+                orelse = self.explicate_effect(
+                    orelse, goto, basic_blocks, breakto
+                )
+                return self.explicate_pred(
+                    test, body, orelse, basic_blocks, breakto
+                )
             case Begin(body, result):
                 return self.explicate_stmts(
                     body,
-                    self.explicate_effect(result, cont, basic_blocks),
+                    self.explicate_effect(result, cont, basic_blocks, breakto),
                     basic_blocks,
+                    breakto,
                 )
             case _:
                 return (
@@ -1390,22 +1716,28 @@ __unquote__[result] = __unquote__[alloc]
         target: expr,
         cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]],
+        breakto: Optional[Promise[list[stmt]]],
     ) -> Promise[list[stmt]]:
         match value:
             case IfExp(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
                 body = self.explicate_assign(
-                    body, target, goto, basic_blocks
+                    body, target, goto, basic_blocks, breakto
                 )
                 orelse = self.explicate_assign(
-                    orelse, target, goto, basic_blocks
+                    orelse, target, goto, basic_blocks, breakto
                 )
-                return self.explicate_pred(test, body, orelse, basic_blocks)
+                return self.explicate_pred(
+                    test, body, orelse, basic_blocks, breakto
+                )
             case Begin(body, result):
                 return self.explicate_stmts(
                     body,
-                    self.explicate_assign(result, target, cont, basic_blocks),
+                    self.explicate_assign(
+                        result, target, cont, basic_blocks, breakto
+                    ),
                     basic_blocks,
+                    breakto,
                 )
             case _:
                 return Promise(lambda: [Assign([target], value), *cont.force()])
@@ -1416,12 +1748,15 @@ __unquote__[result] = __unquote__[alloc]
         body: Promise[list[stmt]],
         orelse: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]],
+        breakto: Optional[Promise[list[stmt]]],
     ) -> Promise[list[stmt]]:
         match test:
             case Constant(bool(value)):
                 return body if value else orelse
             case UnaryOp(Not(), operand):
-                return self.explicate_pred(operand, orelse, body, basic_blocks)
+                return self.explicate_pred(
+                    operand, orelse, body, basic_blocks, breakto
+                )
             case Compare():
                 goto_body = self.create_block(body, basic_blocks)
                 goto_orelse = self.create_block(orelse, basic_blocks)
@@ -1432,13 +1767,13 @@ __unquote__[result] = __unquote__[alloc]
                 goto_body = self.create_block(body, basic_blocks)
                 goto_orelse = self.create_block(orelse, basic_blocks)
                 body_inner = self.explicate_pred(
-                    body_inner, goto_body, goto_orelse, basic_blocks
+                    body_inner, goto_body, goto_orelse, basic_blocks, breakto
                 )
                 orelse_inner = self.explicate_pred(
-                    orelse_inner, goto_body, goto_orelse, basic_blocks
+                    orelse_inner, goto_body, goto_orelse, basic_blocks, breakto
                 )
                 return self.explicate_pred(
-                    test_inner, body_inner, orelse_inner, basic_blocks
+                    test_inner, body_inner, orelse_inner, basic_blocks, breakto
                 )
             case Begin(body_inner, result):
                 goto_body = self.create_block(body, basic_blocks)
@@ -1446,9 +1781,10 @@ __unquote__[result] = __unquote__[alloc]
                 return self.explicate_stmts(
                     body_inner,
                     self.explicate_pred(
-                        result, goto_body, goto_orelse, basic_blocks
+                        result, goto_body, goto_orelse, basic_blocks, breakto
                     ),
                     basic_blocks,
+                    breakto,
                 )
             case _:
                 return Promise(lambda: [If(
@@ -1461,19 +1797,23 @@ __unquote__[result] = __unquote__[alloc]
         self,
         value: expr,
         basic_blocks: dict[str, list[stmt]],
+        breakto: Optional[Promise[list[stmt]]],
     ) -> Promise[list[stmt]]:
         match value:
             case Call(func, args):
                 return Promise(lambda: [TailCall(func, args)])
             case IfExp(test, body, orelse):
-                body = self.explicate_tail(body, basic_blocks)
-                orelse = self.explicate_tail(orelse, basic_blocks)
-                return self.explicate_pred(test, body, orelse, basic_blocks)
+                body = self.explicate_tail(body, basic_blocks, breakto)
+                orelse = self.explicate_tail(orelse, basic_blocks, breakto)
+                return self.explicate_pred(
+                    test, body, orelse, basic_blocks, breakto
+                )
             case Begin(body, result):
                 return self.explicate_stmts(
                     body,
-                    self.explicate_tail(result, basic_blocks),
+                    self.explicate_tail(result, basic_blocks, breakto),
                     basic_blocks,
+                    breakto,
                 )
             case _:
                 return Promise(lambda: [Return(value)])
@@ -1483,23 +1823,29 @@ __unquote__[result] = __unquote__[alloc]
         s: stmt,
         cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]],
+        breakto: Optional[Promise[list[stmt]]],
     ) -> Promise[list[stmt]]:
         match s:
             case Expr(value):
-                return self.explicate_effect(value, cont, basic_blocks)
+                return self.explicate_effect(
+                    value, cont, basic_blocks, breakto
+                )
             case Assign([target], value):
-                return self.explicate_assign(value, target, cont, basic_blocks)
+                return self.explicate_assign(
+                    value, target, cont, basic_blocks, breakto
+                )
             case Return(value):
                 if value is None:
                     value = Constant(0)
-                return self.explicate_tail(value, basic_blocks)
+                return self.explicate_tail(value, basic_blocks, breakto)
             case If(test, body, orelse):
                 goto = self.create_block(cont, basic_blocks)
                 return self.explicate_pred(
                     test,
-                    self.explicate_stmts(body, goto, basic_blocks),
-                    self.explicate_stmts(orelse, goto, basic_blocks),
+                    self.explicate_stmts(body, goto, basic_blocks, breakto),
+                    self.explicate_stmts(orelse, goto, basic_blocks, breakto),
                     basic_blocks,
+                    breakto,
                 )
             case While(test, body, orelse):
                 label = label_name(generate_name('block'))
@@ -1507,17 +1853,21 @@ __unquote__[result] = __unquote__[alloc]
                 goto = self.create_block(cont, basic_blocks)
                 basic_blocks[label] = self.explicate_pred(
                     test,
-                    self.explicate_stmts(body, start, basic_blocks),
-                    self.explicate_stmts(orelse, goto, basic_blocks),
+                    self.explicate_stmts(body, start, basic_blocks, goto),
+                    self.explicate_stmts(orelse, goto, basic_blocks, breakto),
                     basic_blocks,
+                    breakto,
                 ).force()
                 return start
+            case Break():
+                assert breakto is not None
+                return breakto
             case Collect():
                 return Promise(lambda: [s, *cont.force()])
             case Return(value):
                 if value is None:
                     value = Constant(0)
-                return self.explicate_tail(value, basic_blocks)
+                return self.explicate_tail(value, basic_blocks, breakto)
             case _:
                 raise ValueError(
                     f"explicate_stmt: unexpected {repr(s)}"
@@ -1528,16 +1878,17 @@ __unquote__[result] = __unquote__[alloc]
         ss: list[stmt],
         cont: Promise[list[stmt]],
         basic_blocks: dict[str, list[stmt]],
+        breakto: Optional[Promise[list[stmt]]],
     ) -> Promise[list[stmt]]:
         body = cont
         for s in reversed(ss):
-            body = self.explicate_stmt(s, body, basic_blocks)
+            body = self.explicate_stmt(s, body, basic_blocks, breakto)
         return body
 
     def explicate_function(self, f: FunctionDef) -> CFunctionDef:
         basic_blocks = {}
         basic_blocks[label_name(f'{f.name}_start')] = self.explicate_stmts(
-            f.body, Promise(lambda: [Return(Constant(0))]), basic_blocks
+            f.body, Promise(lambda: [Return(Constant(0))]), basic_blocks, None
         ).force()
         return CFunctionDef(
             f.name,
@@ -1663,6 +2014,35 @@ __unquote__[result] = __unquote__[alloc]
                     Instr('addq', [self.select_arg(target), Reg('r11')]),
                     Instr('movq', [self.select_arg(value), Deref('r11', 8)]),
                 ]
+            case 'any_load_unsafe', [value, slice]:
+                return [
+                    Instr('movq', [Immediate(-8), Reg('r11')]),
+                    Instr('andq', [self.select_arg(value), Reg('r11')]),
+                    Instr('movq', [self.select_arg(slice), Reg('rax')]),
+                    Instr('addq', [Immediate(1), Reg('rax')]),
+                    Instr('imulq', [Immediate(8), Reg('rax')]),
+                    Instr('addq', [Reg('rax'), Reg('r11')]),
+                    Instr('movq', [Deref('r11', 0), Reg('rax')]),
+                ]
+            case 'any_len', [arg]:
+                MASK = ((1 << 6) - 1) << 1
+                return [
+                    Instr('movq', [Immediate(-8), Reg('r11')]),
+                    Instr('andq', [self.select_arg(arg), Reg('r11')]),
+                    Instr('movq', [Deref('r11', 0), Reg('r11')]),
+                    Instr('andq', [Immediate(MASK), Reg('r11')]),
+                    Instr('sarq', [Immediate(1), Reg('r11')]),
+                    Instr('movq', [Reg('r11'), Reg('rax')]),
+                ]
+            case 'make_any', [value, Constant(int(tag))]:
+                return [
+                    Instr('movq', [self.select_arg(value), Reg('rax')]),
+                    Instr('salq', [Immediate(3), Reg('rax')]),
+                    Instr('orq', [Immediate(tag), Reg('rax')]),
+                ] if tag in [tagof(IntType()), tagof(BoolType())] else [
+                    Instr('movq', [self.select_arg(value), Reg('rax')]),
+                    Instr('orq', [Immediate(tag), Reg('rax')]),
+                ]
             case _ if id in EXTERNALS:
                 func = EXTERNALS[id]
                 return [
@@ -1768,6 +2148,21 @@ __unquote__[result] = __unquote__[alloc]
                 ]
             case UncheckedCast(value, _):
                 return self.select_exp(value)
+            case TagOf(value):
+                return [
+                    Instr('movq', [self.select_arg(value), Reg('rax')]),
+                    Instr('andq', [Immediate(7), Reg('rax')]),
+                ]
+            case ValueOf(value, (IntType() | BoolType())):
+                return [
+                    Instr('movq', [self.select_arg(value), Reg('rax')]),
+                    Instr('sarq', [Immediate(3), Reg('rax')]),
+                ]
+            case ValueOf(value):
+                return [
+                    Instr('movq', [Immediate(-8), Reg('rax')]),
+                    Instr('andq', [self.select_arg(value), Reg('rax')]),
+                ]
             case _:
                 raise ValueError(
                     f"select_exp: unexpected {repr(e)}"
